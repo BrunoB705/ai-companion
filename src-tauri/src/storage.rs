@@ -1,0 +1,240 @@
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+const KEYRING_SERVICE: &str = "ai-companion-win";
+const KEYRING_USER: &str = "opencode_go_api_key";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    Es,
+    En,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompanionMode {
+    Guide,
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseSpeed {
+    Slow,
+    Normal,
+    Fast,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppSettings {
+    pub language: Language,
+    pub mode: CompanionMode,
+    pub model_id: Option<String>,
+    pub mouse_speed: MouseSpeed,
+    pub hotkey: String,
+    pub voice_id: String,
+    pub onboarding_complete: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            language: Language::Es,
+            mode: CompanionMode::Guide,
+            model_id: None,
+            mouse_speed: MouseSpeed::Normal,
+            hotkey: "Ctrl+Shift+Space".into(),
+            voice_id: "es_ES-davefx-medium".into(),
+            onboarding_complete: false,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("No se pudo acceder al archivo de configuración: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("No se pudo procesar el formato de configuración: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("No se pudo acceder al almacén seguro de Windows: {0}")]
+    Keyring(String),
+}
+
+pub trait SecretStore: Send + Sync {
+    fn get_api_key(&self) -> Result<Option<String>, StorageError>;
+    fn set_api_key(&self, key: &str) -> Result<(), StorageError>;
+    fn delete_api_key(&self) -> Result<(), StorageError>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct KeyringSecretStore;
+
+impl KeyringSecretStore {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn entry() -> Result<keyring::Entry, StorageError> {
+        keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
+            .map_err(|err| StorageError::Keyring(err.to_string()))
+    }
+}
+
+impl SecretStore for KeyringSecretStore {
+    fn get_api_key(&self) -> Result<Option<String>, StorageError> {
+        match Self::entry()?.get_password() {
+            Ok(secret) => Ok(Some(secret)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(StorageError::Keyring(err.to_string())),
+        }
+    }
+
+    fn set_api_key(&self, key: &str) -> Result<(), StorageError> {
+        Self::entry()?
+            .set_password(key)
+            .map_err(|err| StorageError::Keyring(err.to_string()))
+    }
+
+    fn delete_api_key(&self) -> Result<(), StorageError> {
+        match Self::entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(StorageError::Keyring(err.to_string())),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SettingsStore {
+    path: PathBuf,
+}
+
+impl SettingsStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn default_path() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("ai-companion").join("settings.json")
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn load(&self) -> AppSettings {
+        let Ok(contents) = fs::read_to_string(&self.path) else {
+            return AppSettings::default();
+        };
+        serde_json::from_str(&contents).unwrap_or_default()
+    }
+
+    pub fn save(&self, settings: &AppSettings) -> Result<(), StorageError> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let payload = serde_json::to_vec_pretty(settings)?;
+        let mut tmp_os = self.path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+
+        let write_result = (|| -> Result<(), std::io::Error> {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StorageError::Io(err));
+        }
+
+        if let Err(err) = fs::rename(&tmp_path, &self.path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StorageError::Io(err));
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn settings_defaults_and_roundtrip() {
+        let dir = tempdir().unwrap();
+        let store = SettingsStore::new(dir.path().join("settings.json"));
+        let defaults = store.load();
+        assert_eq!(defaults.language, Language::Es);
+        assert_eq!(defaults.mode, CompanionMode::Guide);
+        assert_eq!(defaults.model_id, None);
+        assert_eq!(defaults.mouse_speed, MouseSpeed::Normal);
+        assert_eq!(defaults.hotkey, "Ctrl+Shift+Space");
+        assert_eq!(defaults.voice_id, "es_ES-davefx-medium");
+        assert!(!defaults.onboarding_complete);
+
+        let updated = AppSettings {
+            language: Language::En,
+            mode: CompanionMode::Auto,
+            model_id: Some("kimi-k3.1-pro".into()),
+            mouse_speed: MouseSpeed::Fast,
+            hotkey: "Ctrl+Alt+Space".into(),
+            voice_id: "en_US-lessac-medium".into(),
+            onboarding_complete: true,
+        };
+        store.save(&updated).unwrap();
+        assert_eq!(store.load(), updated);
+    }
+
+    #[test]
+    fn corrupted_settings_file_falls_back_to_defaults() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{ invalid json").unwrap();
+        let store = SettingsStore::new(path);
+        assert_eq!(store.load(), AppSettings::default());
+    }
+
+    #[test]
+    fn save_creates_parent_dirs_and_leaves_no_tmp_file() {
+        let dir = tempdir().unwrap();
+        let nested = dir.path().join("nested").join("dir").join("settings.json");
+        let store = SettingsStore::new(nested.clone());
+        let settings = AppSettings::default();
+        store.save(&settings).unwrap();
+
+        assert!(nested.exists());
+        assert!(!nested.with_extension("json.tmp").exists());
+        assert_eq!(store.load(), settings);
+    }
+
+    #[test]
+    fn partial_settings_json_fills_missing_fields_with_defaults() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"language":"en","onboardingComplete":true}"#).unwrap();
+        let store = SettingsStore::new(path);
+        let loaded = store.load();
+        assert_eq!(loaded.language, Language::En);
+        assert!(loaded.onboarding_complete);
+        assert_eq!(loaded.mode, CompanionMode::Guide);
+        assert_eq!(loaded.hotkey, "Ctrl+Shift+Space");
+        assert_eq!(loaded.voice_id, "es_ES-davefx-medium");
+    }
+}
