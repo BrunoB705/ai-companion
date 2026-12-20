@@ -1,4 +1,5 @@
 use std::fmt;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER, USER_AGENT};
@@ -40,6 +41,8 @@ impl OpenCodeGoProvider {
     pub fn with_base_url(api_key: String, base_url: impl Into<String>) -> Self {
         let client = Client::builder()
             .user_agent(APP_USER_AGENT)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(90))
             .build()
             .expect("failed to initialize HTTP client");
 
@@ -198,8 +201,9 @@ impl LlmProvider for OpenCodeGoProvider {
             .next()
             .ok_or_else(|| ProviderError::Unexpected("empty choices in completion response".into()))?;
 
-        let mut tool_calls = Vec::with_capacity(choice.message.tool_calls.len());
-        for tc in choice.message.tool_calls {
+        let raw_tool_calls = choice.message.tool_calls.unwrap_or_default();
+        let mut tool_calls = Vec::with_capacity(raw_tool_calls.len());
+        for tc in raw_tool_calls {
             let arguments = if tc.function.arguments.trim().is_empty() {
                 Value::Object(serde_json::Map::new())
             } else {
@@ -450,7 +454,7 @@ struct ChatChoiceMessage {
     #[serde(default)]
     content: Option<String>,
     #[serde(default)]
-    tool_calls: Vec<WireToolCall>,
+    tool_calls: Option<Vec<WireToolCall>>,
 }
 
 #[cfg(test)]
@@ -814,5 +818,46 @@ mod tests {
         assert_eq!(usage.monthly.status, "warning");
         assert_eq!(usage.monthly.percent, 81);
         assert_eq!(usage.monthly.resets_at, "2027-01-01T00:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn tolerates_null_tool_calls_in_completion_response() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/openai/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Listo.",
+                            "tool_calls": null
+                        }
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenCodeGoProvider::with_base_url("test-key".into(), server.uri());
+        let response = provider
+            .complete_turn(TurnRequest {
+                model_id: "deepseek-v4.1-flash".into(),
+                session_id: Uuid::new_v4().to_string(),
+                system_prompt: "Helper".into(),
+                messages: vec![ChatMessage {
+                    role: "user".into(),
+                    content: Some(MessageContent::Text("Hola".into())),
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                }],
+                tools: vec![],
+                max_tokens: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(response.text.as_deref(), Some("Listo."));
+        assert!(response.tool_calls.is_empty());
     }
 }
