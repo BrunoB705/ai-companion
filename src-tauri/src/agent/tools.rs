@@ -1,0 +1,307 @@
+use serde_json::{json, Value};
+
+use crate::input::{InputAction, MouseButton, ScrollDir};
+use crate::provider::{ToolCall, ToolDefinition};
+use crate::storage::CompanionMode;
+
+pub fn tools_for_mode(mode: CompanionMode) -> Vec<ToolDefinition> {
+    let mut tools = vec![highlight_and_explain_tool()];
+
+    if mode == CompanionMode::Auto {
+        tools.extend([
+            click_tool(),
+            type_text_tool(),
+            press_keys_tool(),
+            scroll_tool(),
+            request_confirmation_tool(),
+        ]);
+    }
+
+    tools.push(ask_user_tool());
+    tools.push(finish_tool());
+    tools
+}
+
+pub fn parse_input_action(tool_call: &ToolCall) -> Option<InputAction> {
+    let args = tool_call.arguments.as_object()?;
+
+    match tool_call.name.as_str() {
+        "click" => {
+            let button = match args.get("button") {
+                None | Some(Value::Null) => MouseButton::Left,
+                Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
+                    "left" => MouseButton::Left,
+                    "right" => MouseButton::Right,
+                    "middle" => MouseButton::Middle,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+
+            let double = match args.get("double") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                _ => return None,
+            };
+
+            if let Some(id_val) = args.get("element_id").filter(|v| !v.is_null()) {
+                let raw_id = id_val.as_u64()?;
+                let element_id = usize::try_from(raw_id).ok()?;
+                return Some(InputAction::ClickElement {
+                    element_id,
+                    button,
+                    double,
+                });
+            }
+
+            let x_norm = parse_finite_f32(args.get("x_norm")?)?;
+            let y_norm = parse_finite_f32(args.get("y_norm")?)?;
+            Some(InputAction::ClickPoint {
+                x_norm,
+                y_norm,
+                button,
+                double,
+            })
+        }
+        "type_text" => {
+            let text = args.get("text")?.as_str()?.to_string();
+            let press_enter = match args.get("press_enter") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                _ => return None,
+            };
+            Some(InputAction::TypeText { text, press_enter })
+        }
+        "press_keys" => {
+            let raw_keys = args.get("keys")?.as_array()?;
+            if raw_keys.is_empty() {
+                return None;
+            }
+            let mut keys = Vec::with_capacity(raw_keys.len());
+            for item in raw_keys {
+                let key = item.as_str()?.trim();
+                if key.is_empty() {
+                    return None;
+                }
+                keys.push(key.to_string());
+            }
+            Some(InputAction::PressKeys { keys })
+        }
+        "scroll" => {
+            let direction = match args.get("direction")?.as_str()?.to_ascii_lowercase().as_str() {
+                "up" => ScrollDir::Up,
+                "down" => ScrollDir::Down,
+                "left" => ScrollDir::Left,
+                "right" => ScrollDir::Right,
+                _ => return None,
+            };
+            let amount = match args.get("amount") {
+                None | Some(Value::Null) => 3,
+                Some(v) => {
+                    let parsed = i32::try_from(v.as_i64()?).ok()?;
+                    if parsed == 0 {
+                        return None;
+                    }
+                    parsed
+                }
+            };
+            let x_norm = match args.get("x_norm") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(parse_finite_f32(v)?),
+            };
+            let y_norm = match args.get("y_norm") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(parse_finite_f32(v)?),
+            };
+            Some(InputAction::Scroll {
+                direction,
+                amount,
+                x_norm,
+                y_norm,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_finite_f32(value: &Value) -> Option<f32> {
+    let f = value.as_f64()? as f32;
+    if f.is_finite() {
+        Some(f)
+    } else {
+        None
+    }
+}
+
+fn highlight_and_explain_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "highlight_and_explain".into(),
+        description: "Highlight a UI element on screen and explain the step in plain language."
+            .into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "element_id": {
+                    "type": "integer",
+                    "description": "ID from the numbered UI elements list"
+                },
+                "bbox": {
+                    "type": "object",
+                    "description": "Optional fallback screen rectangle if no element_id matches",
+                    "properties": {
+                        "x": { "type": "integer" },
+                        "y": { "type": "integer" },
+                        "width": { "type": "integer" },
+                        "height": { "type": "integer" }
+                    },
+                    "required": ["x", "y", "width", "height"]
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Short, friendly explanation for the user"
+                },
+                "speech": {
+                    "type": "string",
+                    "description": "Optional shorter phrase for text-to-speech"
+                }
+            },
+            "required": ["message"]
+        }),
+    }
+}
+
+fn click_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "click".into(),
+        description: "Click a UI element by element_id (preferred) or normalized coordinates."
+            .into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "element_id": {
+                    "type": "integer",
+                    "description": "ID from the numbered UI elements list"
+                },
+                "x_norm": {
+                    "type": "number",
+                    "description": "Normalized X coordinate (0.0 to 1.0)"
+                },
+                "y_norm": {
+                    "type": "number",
+                    "description": "Normalized Y coordinate (0.0 to 1.0)"
+                },
+                "button": {
+                    "type": "string",
+                    "enum": ["left", "right", "middle"]
+                },
+                "double": {
+                    "type": "boolean"
+                }
+            }
+        }),
+    }
+}
+
+fn type_text_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "type_text".into(),
+        description: "Type text into the currently focused field (never for passwords).".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "text": { "type": "string" },
+                "press_enter": { "type": "boolean" }
+            },
+            "required": ["text"]
+        }),
+    }
+}
+
+fn press_keys_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "press_keys".into(),
+        description: "Press a keyboard shortcut or sequence of keys (e.g. [\"Ctrl\", \"S\"])."
+            .into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "keys": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1
+                }
+            },
+            "required": ["keys"]
+        }),
+    }
+}
+
+fn scroll_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "scroll".into(),
+        description: "Scroll the active view or at optional normalized coordinates.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "direction": {
+                    "type": "string",
+                    "enum": ["up", "down", "left", "right"]
+                },
+                "amount": {
+                    "type": "integer",
+                    "description": "Scroll wheel ticks (default 3)"
+                },
+                "x_norm": { "type": "number" },
+                "y_norm": { "type": "number" }
+            },
+            "required": ["direction"]
+        }),
+    }
+}
+
+fn request_confirmation_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "request_confirmation".into(),
+        description: "Ask the user for explicit approval before a sensitive or irreversible action."
+            .into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "summary": { "type": "string" },
+                "reason": { "type": "string" }
+            },
+            "required": ["summary", "reason"]
+        }),
+    }
+}
+
+fn ask_user_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "ask_user".into(),
+        description: "Ask the user a clarifying question or ask them to complete a manual step."
+            .into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "message": { "type": "string" },
+                "speech": { "type": "string" }
+            },
+            "required": ["message"]
+        }),
+    }
+}
+
+fn finish_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "finish".into(),
+        description: "Finish the task and summarize the outcome in plain language.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "message": { "type": "string" },
+                "speech": { "type": "string" }
+            },
+            "required": ["message"]
+        }),
+    }
+}

@@ -20,7 +20,7 @@ keyring = { version = "3", features = ["windows-native"] }
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 xcap = { version = "0.10", features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 windows = { version = "0.62", features = [

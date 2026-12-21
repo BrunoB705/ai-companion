@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod input;
 pub mod provider;
 pub mod safety;
