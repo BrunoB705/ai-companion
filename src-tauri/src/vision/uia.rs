@@ -2,8 +2,9 @@ use std::collections::VecDeque;
 use std::mem::size_of;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
 };
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
@@ -20,7 +21,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_MenuItemControlTypeId, UIA_TabItemControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_HWNDNEXT,
+    WS_EX_TOOLWINDOW,
 };
 
 use crate::vision::{
@@ -30,6 +33,7 @@ use crate::vision::{
 
 const MAX_UI_ELEMENTS: usize = 60;
 const MAX_VISITED_NODES: usize = 2000;
+const MAX_ZORDER_WALK: usize = 512;
 
 pub struct WindowsUiaReader;
 
@@ -145,14 +149,104 @@ fn interactive_control_type(id: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
     }
 }
 
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    hr.is_ok() && cloaked != 0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_real_app_window_candidate(
+    pid: u32,
+    exclude_pid: u32,
+    visible: bool,
+    minimized: bool,
+    ex_style: i32,
+    cloaked: bool,
+    width: i32,
+    height: i32,
+) -> bool {
+    if pid == 0 || pid == exclude_pid {
+        return false;
+    }
+    if !visible || minimized || cloaked {
+        return false;
+    }
+    if (ex_style as u32) & WS_EX_TOOLWINDOW.0 != 0 {
+        return false;
+    }
+    width > 0 && height > 0
+}
+
+fn find_target_window(foreground: HWND, exclude_pid: u32) -> Option<(HWND, u32)> {
+    let mut fg_pid: u32 = 0;
+    unsafe { GetWindowThreadProcessId(foreground, Some(&mut fg_pid)) };
+    if fg_pid != exclude_pid {
+        return Some((foreground, fg_pid));
+    }
+
+    let mut current = foreground;
+    for _ in 0..MAX_ZORDER_WALK {
+        let Ok(next) = (unsafe { GetWindow(current, GW_HWNDNEXT) }) else {
+            break;
+        };
+        if next.0.is_null() {
+            break;
+        }
+        current = next;
+
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(current, Some(&mut pid)) };
+        if pid == 0 || pid == exclude_pid {
+            continue;
+        }
+
+        let visible = unsafe { IsWindowVisible(current) }.as_bool();
+        if !visible {
+            continue;
+        }
+        let minimized = unsafe { IsIconic(current) }.as_bool();
+        if minimized {
+            continue;
+        }
+        let ex_style = unsafe { GetWindowLongW(current, GWL_EXSTYLE) };
+        let cloaked = is_window_cloaked(current);
+        let mut rect = RECT::default();
+        let has_rect = unsafe { GetWindowRect(current, &mut rect) }.is_ok();
+        let width = if has_rect {
+            rect.right.saturating_sub(rect.left)
+        } else {
+            0
+        };
+        let height = if has_rect {
+            rect.bottom.saturating_sub(rect.top)
+        } else {
+            0
+        };
+
+        if is_real_app_window_candidate(pid, exclude_pid, visible, minimized, ex_style, cloaked, width, height) {
+            return Some((current, pid));
+        }
+    }
+
+    None
+}
+
 impl UiAutomationReader for WindowsUiaReader {
     fn read_foreground_window(
         &self,
         exclude_pid: u32,
         monitor: &MonitorGeometry,
     ) -> Result<UiSnapshot, VisionError> {
-        let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.0.is_null() {
+        let fg_hwnd = unsafe { GetForegroundWindow() };
+        if fg_hwnd.0.is_null() {
             return Ok(UiSnapshot {
                 window_title: String::new(),
                 is_elevated: false,
@@ -160,15 +254,13 @@ impl UiAutomationReader for WindowsUiaReader {
             });
         }
 
-        let mut pid: u32 = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid == exclude_pid {
+        let Some((hwnd, pid)) = find_target_window(fg_hwnd, exclude_pid) else {
             return Ok(UiSnapshot {
                 window_title: String::new(),
                 is_elevated: false,
                 elements: Vec::new(),
             });
-        }
+        };
 
         let window_title = read_window_title(hwnd);
         let is_elevated = is_process_elevated(pid);
@@ -279,5 +371,24 @@ impl UiAutomationReader for WindowsUiaReader {
             is_elevated,
             elements,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_app_window_candidate_filters_overlays_and_excluded_pids() {
+        let tool = WS_EX_TOOLWINDOW.0 as i32;
+        assert!(is_real_app_window_candidate(100, 42, true, false, 0, false, 800, 600));
+        assert!(!is_real_app_window_candidate(42, 42, true, false, 0, false, 800, 600));
+        assert!(!is_real_app_window_candidate(0, 42, true, false, 0, false, 800, 600));
+        assert!(!is_real_app_window_candidate(100, 42, false, false, 0, false, 800, 600));
+        assert!(!is_real_app_window_candidate(100, 42, true, true, 0, false, 800, 600));
+        assert!(!is_real_app_window_candidate(100, 42, true, false, tool, false, 800, 600));
+        assert!(!is_real_app_window_candidate(100, 42, true, false, 0, true, 800, 600));
+        assert!(!is_real_app_window_candidate(100, 42, true, false, 0, false, 0, 600));
+        assert!(!is_real_app_window_candidate(100, 42, true, false, 0, false, 800, 0));
     }
 }

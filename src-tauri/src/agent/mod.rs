@@ -24,6 +24,7 @@ pub use prompts::{format_ui_elements_context, system_prompt};
 pub use tools::{parse_input_action, tools_for_mode};
 
 pub const MAX_AUTONOMOUS_STEPS: usize = 15;
+pub const MAX_CONSECUTIVE_FAILURES: usize = 4;
 const CONFIRMATION_POLL_MS: u64 = 25;
 const MAX_HISTORY_MESSAGES: usize = 40;
 
@@ -175,6 +176,8 @@ impl AgentOrchestrator {
         });
 
         let mut autonomous_steps_in_batch: usize = 0;
+        let mut llm_iterations_in_batch: usize = 0;
+        let mut consecutive_failures: usize = 0;
         let mut border_active = false;
 
         loop {
@@ -182,6 +185,21 @@ impl AgentOrchestrator {
                 emit_abort(&emit);
                 return;
             }
+
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES
+                || llm_iterations_in_batch >= MAX_AUTONOMOUS_STEPS * 2
+            {
+                let notice = repeated_failures_message(lang);
+                emit(AgentEvent::AssistantMessage {
+                    text: notice.clone(),
+                    speech: Some(notice.clone()),
+                });
+                emit(AgentEvent::ControlBorder(false));
+                emit(AgentEvent::StateChanged(AgentState::Idle));
+                self.record_text_turn(&user_text, &notice);
+                return;
+            }
+            llm_iterations_in_batch += 1;
 
             emit(AgentEvent::StateChanged(AgentState::Thinking));
             let request = TurnRequest {
@@ -339,10 +357,22 @@ impl AgentOrchestrator {
                         }
 
                         let Some(action) = parse_input_action(call) else {
+                            consecutive_failures += 1;
                             tool_results.push(tool_result_msg(
                                 &call.id,
                                 json!({ "ok": false, "error": "invalid arguments" }),
                             ));
+                            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                                let notice = repeated_failures_message(lang);
+                                emit(AgentEvent::AssistantMessage {
+                                    text: notice.clone(),
+                                    speech: Some(notice.clone()),
+                                });
+                                emit(AgentEvent::ControlBorder(false));
+                                emit(AgentEvent::StateChanged(AgentState::Idle));
+                                self.record_text_turn(&user_text, &notice);
+                                return;
+                            }
                             continue;
                         };
 
@@ -383,6 +413,7 @@ impl AgentOrchestrator {
                                 return;
                             }
                             autonomous_steps_in_batch = 0;
+                            llm_iterations_in_batch = 0;
                         }
 
                         // Conservative guard until UiSnapshot tracks UIA GetFocusedElement().
@@ -396,6 +427,7 @@ impl AgentOrchestrator {
                             &action,
                             &observation.snapshot.elements,
                             focused_is_password,
+                            &observation.screen.monitor,
                         ) {
                             SafetyDecision::BlockPasswordField => {
                                 let notice = password_blocked_message(lang);
@@ -468,6 +500,7 @@ impl AgentOrchestrator {
                                     return;
                                 }
                                 autonomous_steps_in_batch += 1;
+                                consecutive_failures = 0;
                                 took_action = true;
                                 tool_results.push(tool_result_msg(&call.id, json!({ "ok": true })));
                             }
@@ -480,18 +513,42 @@ impl AgentOrchestrator {
                                     emit_abort(&emit);
                                     return;
                                 }
+                                consecutive_failures += 1;
                                 tool_results.push(tool_result_msg(
                                     &call.id,
                                     json!({ "ok": false, "error": err.to_string() }),
                                 ));
+                                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                                    let notice = repeated_failures_message(lang);
+                                    emit(AgentEvent::AssistantMessage {
+                                        text: notice.clone(),
+                                        speech: Some(notice.clone()),
+                                    });
+                                    emit(AgentEvent::ControlBorder(false));
+                                    emit(AgentEvent::StateChanged(AgentState::Idle));
+                                    self.record_text_turn(&user_text, &notice);
+                                    return;
+                                }
                             }
                         }
                     }
                     _ => {
+                        consecutive_failures += 1;
                         tool_results.push(tool_result_msg(
                             &call.id,
                             json!({ "ok": false, "error": "unknown tool" }),
                         ));
+                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                            let notice = repeated_failures_message(lang);
+                            emit(AgentEvent::AssistantMessage {
+                                text: notice.clone(),
+                                speech: Some(notice.clone()),
+                            });
+                            emit(AgentEvent::ControlBorder(false));
+                            emit(AgentEvent::StateChanged(AgentState::Idle));
+                            self.record_text_turn(&user_text, &notice);
+                            return;
+                        }
                     }
                 }
             }
@@ -832,6 +889,19 @@ fn default_confirm_reason(lang: Language) -> String {
     match lang {
         Language::Es => "Prefiero comprobarlo contigo antes de continuar.".into(),
         Language::En => "I'd like to check with you before continuing.".into(),
+    }
+}
+
+fn repeated_failures_message(lang: Language) -> String {
+    match lang {
+        Language::Es => {
+            "No logré completar ese paso después de varios intentos. Prefiero detenerme para que lo revises y me digas cómo quieres continuar."
+                .into()
+        }
+        Language::En => {
+            "I couldn't complete that step after several tries. I'm pausing here so you can take a look and let me know how you'd like to continue."
+                .into()
+        }
     }
 }
 
@@ -1575,5 +1645,97 @@ mod tests {
         assert!(res1.contains("\"ok\":true"));
         assert!(res2.contains("\"ok\":false"));
         assert!(res2.contains("skipped"));
+    }
+
+    #[tokio::test]
+    async fn repeated_failed_tool_calls_stop_instead_of_looping_forever() {
+        let el = test_element(1, "Aceptar", "Button", false);
+        let llm = Arc::new(MockLlm::with_default(TurnResponse {
+            text: None,
+            tool_calls: vec![ToolCall {
+                id: "call_unknown".into(),
+                name: "nonexistent_tool".into(),
+                arguments: json!({}),
+            }],
+        }));
+        let screen = Arc::new(MockScreen::new());
+        let uia = Arc::new(MockUia::new(UiSnapshot {
+            window_title: "Ventana".into(),
+            is_elevated: false,
+            elements: vec![el.clone()],
+        }));
+        let input = Arc::new(MockInput::new());
+        let abort = Arc::new(AbortMonitor::new());
+        let orch = AgentOrchestrator::new(llm.clone(), screen, uia, input.clone(), abort, 999);
+
+        let (events, emit) = event_collector();
+        orch.run_turn(
+            "Haz algo imposible".into(),
+            CompanionMode::Auto,
+            Language::Es,
+            "deepseek-v4.1-flash".into(),
+            MouseSpeed::Normal,
+            emit,
+        )
+        .await;
+
+        assert!(llm.requests().len() <= MAX_CONSECUTIVE_FAILURES);
+        assert!(input.executed().is_empty());
+        let captured = events.lock().unwrap().clone();
+        assert!(captured.iter().any(|e| matches!(
+            e,
+            AgentEvent::AssistantMessage { text, .. } if !text.trim().is_empty()
+        )));
+        assert!(captured
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ControlBorder(false))));
+        assert!(captured
+            .iter()
+            .any(|e| matches!(e, AgentEvent::StateChanged(AgentState::Idle))));
+
+        // Also verify repeated invalid arguments terminate within <= MAX_CONSECUTIVE_FAILURES calls.
+        let llm2 = Arc::new(MockLlm::with_default(TurnResponse {
+            text: None,
+            tool_calls: vec![ToolCall {
+                id: "call_bad_args".into(),
+                name: "click".into(),
+                arguments: json!({}),
+            }],
+        }));
+        let screen2 = Arc::new(MockScreen::new());
+        let uia2 = Arc::new(MockUia::new(UiSnapshot {
+            window_title: "Window".into(),
+            is_elevated: false,
+            elements: vec![el],
+        }));
+        let input2 = Arc::new(MockInput::new());
+        let abort2 = Arc::new(AbortMonitor::new());
+        let orch2 = AgentOrchestrator::new(llm2.clone(), screen2, uia2, input2.clone(), abort2, 999);
+
+        let (events2, emit2) = event_collector();
+        orch2
+            .run_turn(
+                "Click invalid".into(),
+                CompanionMode::Auto,
+                Language::En,
+                "deepseek-v4.1-flash".into(),
+                MouseSpeed::Normal,
+                emit2,
+            )
+            .await;
+
+        assert!(llm2.requests().len() <= MAX_CONSECUTIVE_FAILURES);
+        assert!(input2.executed().is_empty());
+        let captured2 = events2.lock().unwrap().clone();
+        assert!(captured2.iter().any(|e| matches!(
+            e,
+            AgentEvent::AssistantMessage { text, .. } if !text.trim().is_empty()
+        )));
+        assert!(captured2
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ControlBorder(false))));
+        assert!(captured2
+            .iter()
+            .any(|e| matches!(e, AgentEvent::StateChanged(AgentState::Idle))));
     }
 }

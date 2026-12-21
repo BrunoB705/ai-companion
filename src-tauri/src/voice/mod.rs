@@ -65,7 +65,7 @@ pub trait TtsEngine: Send + Sync {
 /// 2. directorio del ejecutable actual
 /// 3. `<exe_dir>/resources/`
 /// 4. `<exe_dir>/binaries/`
-/// 5. `<cwd>/src-tauri/binaries/` y `<cwd>/binaries/` (entorno de desarrollo)
+/// 5. `<cwd>/src-tauri/binaries/` y `<cwd>/binaries/` (solo en compilaciones debug)
 /// 6. `%LOCALAPPDATA%/ai-companion/bin/`
 pub(crate) fn find_sidecar_binary(
     exe_name: &str,
@@ -85,6 +85,7 @@ pub(crate) fn find_sidecar_binary(
         }
     }
 
+    #[cfg(debug_assertions)]
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("src-tauri").join("binaries").join(exe_name));
         candidates.push(cwd.join("binaries").join(exe_name));

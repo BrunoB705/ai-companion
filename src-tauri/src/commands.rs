@@ -1,9 +1,11 @@
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 use tokio_util::sync::CancellationToken;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -80,9 +82,20 @@ impl LlmProvider for UnconfiguredProvider {
     }
 }
 
+pub const DEFAULT_HOTKEY: &str = "Ctrl+Shift+Space";
+
+pub fn parse_hotkey_str(raw: &str, lang: Language) -> Result<Shortcut, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(invalid_hotkey_message(lang));
+    }
+    Shortcut::from_str(trimmed).map_err(|_| invalid_hotkey_message(lang))
+}
+
 pub struct AppState {
     pub settings_store: SettingsStore,
     pub settings: Mutex<AppSettings>,
+    pub registered_hotkey: Mutex<Option<Shortcut>>,
     pub secret_store: Arc<dyn SecretStore>,
     pub provider: Arc<RwLock<Option<Arc<dyn LlmProvider>>>>,
     pub orchestrator: Arc<AgentOrchestrator>,
@@ -203,12 +216,52 @@ pub fn get_settings(state: State<'_, AppState>) -> AppSettings {
 }
 
 #[tauri::command]
-pub fn save_settings(settings: AppSettings, state: State<'_, AppState>) -> Result<(), String> {
+pub fn save_settings(
+    mut settings: AppSettings,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     let lang = settings.language;
-    state
-        .settings_store
-        .save(&settings)
-        .map_err(|_| format_storage_error(lang))?;
+    settings.hotkey = settings.hotkey.trim().to_string();
+
+    let (current_hotkey, old_shortcut) = {
+        let cur = lock_unpoisoned(&state.settings);
+        let reg = *lock_unpoisoned(&state.registered_hotkey);
+        (cur.hotkey.clone(), reg)
+    };
+
+    let mut swapped_shortcut: Option<(Option<Shortcut>, Shortcut)> = None;
+    if settings.hotkey != current_hotkey {
+        let new_shortcut = parse_hotkey_str(&settings.hotkey, lang)?;
+        if Some(new_shortcut) != old_shortcut {
+            let manager = app.global_shortcut();
+            if let Some(old) = old_shortcut {
+                let _ = manager.unregister(old);
+            }
+            if manager.register(new_shortcut).is_err() {
+                if let Some(old) = old_shortcut {
+                    let _ = manager.register(old);
+                }
+                return Err(hotkey_registration_error_message(lang));
+            }
+            swapped_shortcut = Some((old_shortcut, new_shortcut));
+        }
+    }
+
+    if state.settings_store.save(&settings).is_err() {
+        if let Some((prev_opt, new_shortcut)) = swapped_shortcut {
+            let manager = app.global_shortcut();
+            let _ = manager.unregister(new_shortcut);
+            if let Some(prev) = prev_opt {
+                let _ = manager.register(prev);
+            }
+        }
+        return Err(format_storage_error(lang));
+    }
+
+    if let Some((_, new_shortcut)) = swapped_shortcut {
+        *lock_unpoisoned(&state.registered_hotkey) = Some(new_shortcut);
+    }
     *lock_unpoisoned(&state.settings) = settings;
     Ok(())
 }
@@ -626,6 +679,32 @@ fn turn_already_running_message(lang: Language) -> String {
     }
 }
 
+fn invalid_hotkey_message(lang: Language) -> String {
+    match lang {
+        Language::Es => {
+            "El atajo de teclado no es válido. Prueba algo como Ctrl+Shift+Space o Alt+Space."
+                .into()
+        }
+        Language::En => {
+            "That keyboard shortcut isn't valid. Try something like Ctrl+Shift+Space or Alt+Space."
+                .into()
+        }
+    }
+}
+
+fn hotkey_registration_error_message(lang: Language) -> String {
+    match lang {
+        Language::Es => {
+            "No pudimos registrar ese atajo de teclado porque otra aplicación lo está usando o no está disponible. Elige otro."
+                .into()
+        }
+        Language::En => {
+            "We couldn't register that keyboard shortcut because another app may be using it or it isn't available. Please choose another one."
+                .into()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -769,6 +848,26 @@ mod tests {
             let msg = turn_already_running_message(lang);
             assert!(!msg.trim().is_empty());
             assert_no_technical_leaks(&msg);
+        }
+    }
+
+    #[test]
+    fn parse_hotkey_str_accepts_valid_and_rejects_invalid() {
+        assert!(parse_hotkey_str("Ctrl+Shift+Space", Language::Es).is_ok());
+        assert!(parse_hotkey_str("Alt+Space", Language::En).is_ok());
+        assert!(parse_hotkey_str("  Ctrl+Shift+Space  ", Language::Es).is_ok());
+
+        for bad in ["invalid-hotkey", "", "   "] {
+            let es_err = parse_hotkey_str(bad, Language::Es).expect_err("expected invalid ES error");
+            let en_err = parse_hotkey_str(bad, Language::En).expect_err("expected invalid EN error");
+            assert!(!es_err.trim().is_empty());
+            assert!(!en_err.trim().is_empty());
+            assert_no_technical_leaks(&es_err);
+            assert_no_technical_leaks(&en_err);
+            assert!(!es_err.contains("Shortcut"));
+            assert!(!en_err.contains("Shortcut"));
+            assert!(!es_err.contains("Parse"));
+            assert!(!en_err.contains("Parse"));
         }
     }
 

@@ -15,17 +15,18 @@ use std::time::Instant;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio_util::sync::CancellationToken;
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowDisplayAffinity, SetWindowsHookExW,
+    TranslateMessage, KBDLLHOOKSTRUCT, MSG, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WM_KEYDOWN,
+    WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::agent::AgentOrchestrator;
-use crate::commands::{emergency_stop, AppState, UnconfiguredProvider};
+use crate::commands::{emergency_stop, parse_hotkey_str, AppState, UnconfiguredProvider, DEFAULT_HOTKEY};
 use crate::input::{AbortMonitor, Win32InputController};
 use crate::provider::opencode_go::OpenCodeGoProvider;
 use crate::provider::LlmProvider;
@@ -46,8 +47,16 @@ static ESCAPE_DOWN: AtomicBool = AtomicBool::new(false);
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let settings_store = SettingsStore::new(SettingsStore::default_path());
-    let initial_settings = settings_store.load();
+    let mut initial_settings = settings_store.load();
     let initial_lang = initial_settings.language;
+
+    let initial_hotkey = match parse_hotkey_str(&initial_settings.hotkey, initial_lang) {
+        Ok(shortcut) => shortcut,
+        Err(_) => {
+            initial_settings.hotkey = DEFAULT_HOTKEY.to_string();
+            parse_hotkey_str(DEFAULT_HOTKEY, initial_lang).expect("DEFAULT_HOTKEY must be valid")
+        }
+    };
 
     let secret_store: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::new());
     let initial_provider: Option<Arc<dyn LlmProvider>> = secret_store
@@ -83,6 +92,7 @@ pub fn run() {
     let app_state = AppState {
         settings_store,
         settings: Mutex::new(initial_settings),
+        registered_hotkey: Mutex::new(None),
         secret_store,
         provider: Arc::new(RwLock::new(initial_provider)),
         orchestrator: Arc::clone(&orchestrator),
@@ -126,7 +136,11 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
 
+            if let Some(dock) = app.get_webview_window("dock") {
+                exclude_window_from_capture(&dock);
+            }
             if let Some(overlay) = app.get_webview_window("overlay") {
+                exclude_window_from_capture(&overlay);
                 let _ = overlay.set_ignore_cursor_events(true);
             }
 
@@ -134,9 +148,11 @@ pub fn run() {
                 eprintln!("No se pudo crear el icono de bandeja: {err}");
             }
 
-            let toggle_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
-            if let Err(err) = app.global_shortcut().register(toggle_shortcut) {
-                eprintln!("No se pudo registrar el atajo global Ctrl+Shift+Space: {err}");
+            if let Err(err) = app.global_shortcut().register(initial_hotkey) {
+                eprintln!("No se pudo registrar el atajo global configurado: {err}");
+            } else if let Some(state) = app.try_state::<AppState>() {
+                *state.registered_hotkey.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(initial_hotkey);
             }
 
             start_escape_hook(
@@ -152,6 +168,13 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error al iniciar la aplicación AI Companion");
+}
+
+fn exclude_window_from_capture(window: &tauri::WebviewWindow) {
+    if let Ok(raw_hwnd) = window.hwnd() {
+        let hwnd = HWND(raw_hwnd.0);
+        let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
+    }
 }
 
 fn setup_system_tray(app: &AppHandle, lang: Language) -> tauri::Result<()> {
