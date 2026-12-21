@@ -100,6 +100,13 @@ fn run_piper_playback(
     }
 
     let mut cmd = Command::new(&bin_path);
+    if let Some(dir) = bin_path.parent() {
+        cmd.current_dir(dir);
+        let espeak_dir = dir.join("espeak-ng-data");
+        if espeak_dir.is_dir() {
+            cmd.arg("--espeak_data").arg(espeak_dir);
+        }
+    }
     configure_background_process(&mut cmd);
     cmd.arg("--model")
         .arg(&model_path)

@@ -59,6 +59,9 @@ impl SttEngine for WhisperSidecarStt {
             fs::write(&temp_wav.0, &wav_bytes)?;
 
             let mut cmd = Command::new(&bin_path);
+            if let Some(dir) = bin_path.parent() {
+                cmd.current_dir(dir);
+            }
             configure_background_process(&mut cmd);
             cmd.arg("-m")
                 .arg(&model_path)
