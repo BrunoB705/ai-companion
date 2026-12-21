@@ -74,6 +74,17 @@ export interface VoiceDownloadProgressPayload {
   total: number;
 }
 
+export interface OverlayHighlightPayload {
+  bbox: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  };
+  message: string;
+  stepDoneButton: boolean;
+}
+
 export const DEFAULT_VOICE_ID: Record<Language, string> = {
   es: "es_ES-davefx-medium",
   en: "en_US-lessac-medium",
@@ -161,4 +172,18 @@ export function onVoiceDownloadProgress(
 
 export function onOpenSettings(cb: () => void): Promise<UnlistenFn> {
   return listen<null>("ui:open_settings", () => cb());
+}
+
+export function onOverlayHighlight(
+  cb: (payload: OverlayHighlightPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<OverlayHighlightPayload>("overlay:highlight", (event) => cb(event.payload));
+}
+
+export function onOverlayClear(cb: () => void): Promise<UnlistenFn> {
+  return listen<null>("overlay:clear", () => cb());
+}
+
+export function onOverlayControlBorder(cb: (active: boolean) => void): Promise<UnlistenFn> {
+  return listen<boolean>("overlay:control_border", (event) => cb(event.payload));
 }
