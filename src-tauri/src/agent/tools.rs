@@ -136,23 +136,25 @@ fn parse_finite_f32(value: &Value) -> Option<f32> {
 fn highlight_and_explain_tool() -> ToolDefinition {
     ToolDefinition {
         name: "highlight_and_explain".into(),
-        description: "Highlight a UI element on screen and explain the step in plain language."
+        description: "Highlight a UI element on screen and explain the step in plain language. \
+                      Prefer element_id from the numbered list. If no element_id matches, use \
+                      bbox_norm with normalized coordinates (0.0 to 1.0) relative to the screenshot."
             .into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "element_id": {
                     "type": "integer",
-                    "description": "ID from the numbered UI elements list"
+                    "description": "Preferred: ID from the numbered UI elements list"
                 },
-                "bbox": {
+                "bbox_norm": {
                     "type": "object",
-                    "description": "Optional fallback screen rectangle if no element_id matches",
+                    "description": "Fallback rectangle normalized to the screenshot (0.0 = top/left, 1.0 = bottom/right)",
                     "properties": {
-                        "x": { "type": "integer" },
-                        "y": { "type": "integer" },
-                        "width": { "type": "integer" },
-                        "height": { "type": "integer" }
+                        "x": { "type": "number", "description": "Left edge (0.0 to 1.0)" },
+                        "y": { "type": "number", "description": "Top edge (0.0 to 1.0)" },
+                        "width": { "type": "number", "description": "Box width (0.0 to 1.0)" },
+                        "height": { "type": "number", "description": "Box height (0.0 to 1.0)" }
                     },
                     "required": ["x", "y", "width", "height"]
                 },

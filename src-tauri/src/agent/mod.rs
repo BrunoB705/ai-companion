@@ -706,19 +706,67 @@ fn resolve_highlight_bbox(args: &Value, elements: &[UiElement], monitor: &Monito
         }
     }
 
-    if let Some(obj) = args.get("bbox").and_then(Value::as_object) {
-        if let (Some(x), Some(y), Some(width), Some(height)) = (
-            obj.get("x").and_then(Value::as_i64),
-            obj.get("y").and_then(Value::as_i64),
-            obj.get("width").and_then(Value::as_i64),
-            obj.get("height").and_then(Value::as_i64),
+    if let Some(obj) = args.get("bbox_norm").and_then(Value::as_object) {
+        if let (Some(x), Some(y), Some(w), Some(h)) = (
+            obj.get("x").and_then(Value::as_f64),
+            obj.get("y").and_then(Value::as_f64),
+            obj.get("width").and_then(Value::as_f64),
+            obj.get("height").and_then(Value::as_f64),
         ) {
-            return Rect {
-                x: x as i32,
-                y: y as i32,
-                width: width.max(1) as i32,
-                height: height.max(1) as i32,
-            };
+            if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() {
+                let x0 = (x as f32).clamp(0.0, 1.0);
+                let y0 = (y as f32).clamp(0.0, 1.0);
+                let x1 = ((x + w.max(0.01)) as f32).clamp(0.0, 1.0);
+                let y1 = ((y + h.max(0.01)) as f32).clamp(0.0, 1.0);
+                let (sx0, sy0) = crate::vision::image_coords_to_screen(x0, y0, monitor);
+                let (sx1, sy1) = crate::vision::image_coords_to_screen(x1, y1, monitor);
+                return Rect {
+                    x: sx0,
+                    y: sy0,
+                    width: (sx1 - sx0).max(16),
+                    height: (sy1 - sy0).max(16),
+                };
+            }
+        }
+    }
+
+    if let Some(obj) = args.get("bbox").and_then(Value::as_object) {
+        if let (Some(x), Some(y), Some(w), Some(h)) = (
+            obj.get("x").and_then(Value::as_f64),
+            obj.get("y").and_then(Value::as_f64),
+            obj.get("width").and_then(Value::as_f64),
+            obj.get("height").and_then(Value::as_f64),
+        ) {
+            if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() {
+                // If all values are in 0.0..=1.0, treat as normalized coordinates.
+                if (0.0..=1.0).contains(&x)
+                    && (0.0..=1.0).contains(&y)
+                    && (0.0..=1.0).contains(&w)
+                    && (0.0..=1.0).contains(&h)
+                    && (w < 1.0 || h < 1.0)
+                {
+                    let (sx0, sy0) =
+                        crate::vision::image_coords_to_screen(x as f32, y as f32, monitor);
+                    let (sx1, sy1) = crate::vision::image_coords_to_screen(
+                        (x + w.max(0.01)) as f32,
+                        (y + h.max(0.01)) as f32,
+                        monitor,
+                    );
+                    return Rect {
+                        x: sx0,
+                        y: sy0,
+                        width: (sx1 - sx0).max(16),
+                        height: (sy1 - sy0).max(16),
+                    };
+                }
+
+                return Rect {
+                    x: x.round() as i32,
+                    y: y.round() as i32,
+                    width: (w.round() as i32).max(16),
+                    height: (h.round() as i32).max(16),
+                };
+            }
         }
     }
 
@@ -1800,5 +1848,41 @@ mod tests {
             &executed[0],
             InputAction::TypeText { text, press_enter: false } if text == "user@example.com"
         ));
+    }
+
+    #[test]
+    fn resolve_highlight_bbox_maps_bbox_norm_on_negative_dpi_monitor() {
+        let monitor = MonitorGeometry {
+            origin_x: -1920,
+            origin_y: 0,
+            physical_width: 1920,
+            physical_height: 1080,
+            dpi_scale: 1.0,
+        };
+        let args = json!({
+            "bbox_norm": { "x": 0.5, "y": 0.5, "width": 0.1, "height": 0.1 }
+        });
+        let rect = resolve_highlight_bbox(&args, &[], &monitor);
+        assert_eq!(rect.x, -960);
+        assert_eq!(rect.y, 540);
+        assert_eq!(rect.width, 192);
+        assert_eq!(rect.height, 108);
+
+        // High-DPI primary monitor (2560x1440 at 125%)
+        let primary = MonitorGeometry {
+            origin_x: 0,
+            origin_y: 0,
+            physical_width: 2560,
+            physical_height: 1440,
+            dpi_scale: 1.25,
+        };
+        let taskbar_args = json!({
+            "bbox_norm": { "x": 0.25, "y": 0.95, "width": 0.05, "height": 0.05 }
+        });
+        let r2 = resolve_highlight_bbox(&taskbar_args, &[], &primary);
+        assert_eq!(r2.x, 640);
+        assert_eq!(r2.y, 1368);
+        assert_eq!(r2.width, 128);
+        assert_eq!(r2.height, 72);
     }
 }

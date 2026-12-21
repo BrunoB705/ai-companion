@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
 
+use windows::core::w;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
 };
@@ -21,9 +22,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_MenuItemControlTypeId, UIA_TabItemControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_HWNDNEXT,
-    WS_EX_TOOLWINDOW,
+    FindWindowExW, FindWindowW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    GWL_EXSTYLE, GW_HWNDNEXT, WS_EX_TOOLWINDOW,
 };
 
 use crate::vision::{
@@ -31,7 +32,8 @@ use crate::vision::{
     VisionError,
 };
 
-const MAX_UI_ELEMENTS: usize = 60;
+const MAX_FOREGROUND_ELEMENTS: usize = 50;
+const MAX_TOTAL_UI_ELEMENTS: usize = 85;
 const MAX_VISITED_NODES: usize = 2000;
 const MAX_ZORDER_WALK: usize = 512;
 
@@ -289,83 +291,30 @@ impl UiAutomationReader for WindowsUiaReader {
             .map_err(|e| VisionError::Uia(format!("ControlViewWalker failed: {e}")))?;
 
         let mut elements = Vec::new();
-        let mut queue: VecDeque<IUIAutomationElement> = VecDeque::new();
-        queue.push_back(root);
-        let mut enqueued = 1usize;
+        collect_elements_from_hwnd(
+            &automation,
+            &walker,
+            root,
+            monitor,
+            MAX_FOREGROUND_ELEMENTS,
+            &mut elements,
+        );
 
-        while let Some(node) = queue.pop_front() {
-            if elements.len() >= MAX_UI_ELEMENTS {
+        // Also inspect primary and secondary Windows taskbars visible on the active monitor
+        // so pinned apps (e.g. Google Chrome, Edge, Start, Search) get real Set-of-Mark IDs.
+        for taskbar_hwnd in find_taskbar_windows() {
+            if elements.len() >= MAX_TOTAL_UI_ELEMENTS {
                 break;
             }
-
-            let is_offscreen = unsafe { node.CurrentIsOffscreen() }
-                .map(|b| b.as_bool())
-                .unwrap_or(false);
-            if is_offscreen {
-                continue;
-            }
-
-            if let Ok(control_type_id) = unsafe { node.CurrentControlType() } {
-                if let Some(control_type) = interactive_control_type(control_type_id) {
-                    let is_enabled = unsafe { node.CurrentIsEnabled() }
-                        .map(|b| b.as_bool())
-                        .unwrap_or(false);
-
-                    if is_enabled {
-                        if let Ok(raw_rect) = unsafe { node.CurrentBoundingRectangle() } {
-                            let width = raw_rect.right.saturating_sub(raw_rect.left);
-                            let height = raw_rect.bottom.saturating_sub(raw_rect.top);
-                            let rect = Rect {
-                                x: raw_rect.left,
-                                y: raw_rect.top,
-                                width,
-                                height,
-                            };
-
-                            if let Some(bbox) = clip_rect_to_monitor(&rect, monitor) {
-                                let name = unsafe { node.CurrentName() }
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_default();
-                                // Reads UIA_IsPasswordPropertyId via its typed COM accessor.
-                                let is_password = unsafe { node.CurrentIsPassword() }
-                                    .map(|b| b.as_bool())
-                                    .unwrap_or(false);
-
-                                elements.push(UiElement {
-                                    id: elements.len() + 1,
-                                    name,
-                                    control_type: control_type.to_string(),
-                                    bbox,
-                                    is_password,
-                                    is_enabled: true,
-                                });
-
-                                if elements.len() >= MAX_UI_ELEMENTS {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if enqueued >= MAX_VISITED_NODES {
-                continue;
-            }
-
-            if let Ok(mut child) = unsafe { walker.GetFirstChildElement(&node) } {
-                loop {
-                    let next = unsafe { walker.GetNextSiblingElement(&child) }.ok();
-                    queue.push_back(child);
-                    enqueued += 1;
-                    if enqueued >= MAX_VISITED_NODES {
-                        break;
-                    }
-                    match next {
-                        Some(n) => child = n,
-                        None => break,
-                    }
-                }
+            if let Ok(tb_root) = unsafe { automation.ElementFromHandle(taskbar_hwnd) } {
+                collect_elements_from_hwnd(
+                    &automation,
+                    &walker,
+                    tb_root,
+                    monitor,
+                    MAX_TOTAL_UI_ELEMENTS,
+                    &mut elements,
+                );
             }
         }
 
@@ -389,6 +338,115 @@ impl UiAutomationReader for WindowsUiaReader {
             elements,
             focused_is_password,
         })
+    }
+}
+
+fn find_taskbar_windows() -> Vec<HWND> {
+    let mut windows = Vec::new();
+    if let Ok(primary) = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) } {
+        if !primary.0.is_null() {
+            windows.push(primary);
+        }
+    }
+    let mut prev: Option<HWND> = None;
+    for _ in 0..8 {
+        match unsafe { FindWindowExW(None, prev, w!("Shell_SecondaryTrayWnd"), None) } {
+            Ok(hwnd) if !hwnd.0.is_null() => {
+                windows.push(hwnd);
+                prev = Some(hwnd);
+            }
+            _ => break,
+        }
+    }
+    windows
+}
+
+fn collect_elements_from_hwnd(
+    _automation: &IUIAutomation,
+    walker: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
+    root: IUIAutomationElement,
+    monitor: &MonitorGeometry,
+    max_total: usize,
+    elements: &mut Vec<UiElement>,
+) {
+    let mut queue: VecDeque<IUIAutomationElement> = VecDeque::new();
+    queue.push_back(root);
+    let mut enqueued = 1usize;
+
+    while let Some(node) = queue.pop_front() {
+        if elements.len() >= max_total {
+            break;
+        }
+
+        let is_offscreen = unsafe { node.CurrentIsOffscreen() }
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        if is_offscreen {
+            continue;
+        }
+
+        if let Ok(control_type_id) = unsafe { node.CurrentControlType() } {
+            if let Some(control_type) = interactive_control_type(control_type_id) {
+                let is_enabled = unsafe { node.CurrentIsEnabled() }
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+
+                if is_enabled {
+                    if let Ok(raw_rect) = unsafe { node.CurrentBoundingRectangle() } {
+                        let width = raw_rect.right.saturating_sub(raw_rect.left);
+                        let height = raw_rect.bottom.saturating_sub(raw_rect.top);
+                        let rect = Rect {
+                            x: raw_rect.left,
+                            y: raw_rect.top,
+                            width,
+                            height,
+                        };
+
+                        if let Some(bbox) = clip_rect_to_monitor(&rect, monitor) {
+                            let name = unsafe { node.CurrentName() }
+                                .map(|s| s.to_string())
+                                .unwrap_or_default();
+                            // Reads UIA_IsPasswordPropertyId via its typed COM accessor.
+                            let is_password = unsafe { node.CurrentIsPassword() }
+                                .map(|b| b.as_bool())
+                                .unwrap_or(false);
+
+                            elements.push(UiElement {
+                                id: elements.len() + 1,
+                                name,
+                                control_type: control_type.to_string(),
+                                bbox,
+                                is_password,
+                                is_enabled: true,
+                            });
+
+                            if elements.len() >= max_total {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if enqueued >= MAX_VISITED_NODES {
+            continue;
+        }
+
+        if let Ok(mut child) = unsafe { walker.GetFirstChildElement(&node) } {
+            loop {
+                let next = unsafe { walker.GetNextSiblingElement(&child) }.ok();
+                queue.push_back(child);
+                enqueued += 1;
+                if enqueued >= MAX_VISITED_NODES {
+                    break;
+                }
+                match next {
+                    Some(n) => child = n,
+                    None => break,
+                }
+            }
+        }
     }
 }
 
