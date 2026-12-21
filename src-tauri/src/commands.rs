@@ -94,6 +94,23 @@ pub struct AppState {
     pub tts_cancel: Arc<Mutex<CancellationToken>>,
     pub(crate) control_border_active: Arc<AtomicBool>,
     pub(crate) highlight_active: Arc<AtomicBool>,
+    pub(crate) turn_running: Arc<AtomicBool>,
+}
+
+struct TurnRunningGuard(Arc<AtomicBool>);
+
+impl TurnRunningGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for TurnRunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 pub fn advance_guide_step_prompt(lang: Language) -> &'static str {
@@ -413,6 +430,9 @@ fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(
         return Ok(());
     }
 
+    let turn_guard = TurnRunningGuard::try_acquire(&state.turn_running)
+        .ok_or_else(|| turn_already_running_message(lang))?;
+
     cancel_tts(&state.tts_cancel);
 
     let orchestrator = Arc::clone(&state.orchestrator);
@@ -503,6 +523,7 @@ fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(
     });
 
     tauri::async_runtime::spawn(async move {
+        let _turn_guard = turn_guard;
         orchestrator
             .run_turn(trimmed, mode, lang, model_id, speed, emit)
             .await;
@@ -590,6 +611,18 @@ fn no_vision_models_message(lang: Language) -> String {
     match lang {
         Language::Es => "No encontramos modelos con visión disponibles para tu cuenta.".into(),
         Language::En => "We couldn't find any vision models available for your account.".into(),
+    }
+}
+
+fn turn_already_running_message(lang: Language) -> String {
+    match lang {
+        Language::Es => {
+            "Ya estoy atendiendo tu pedido anterior. Espera un momento o pulsa Detener.".into()
+        }
+        Language::En => {
+            "I'm already working on your previous request. Please wait a moment or press Stop."
+                .into()
+        }
     }
 }
 
@@ -709,6 +742,34 @@ mod tests {
                 height: 90,
             }
         );
+    }
+
+    #[test]
+    fn turn_running_guard_prevents_overlap_and_releases_on_drop() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let guard = TurnRunningGuard::try_acquire(&flag).expect("first acquire should succeed");
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(TurnRunningGuard::try_acquire(&flag).is_none());
+
+        drop(guard);
+        assert!(!flag.load(Ordering::SeqCst));
+
+        // Reset also occurs when unwinding from a panic inside the task.
+        let flag_for_panic = Arc::clone(&flag);
+        let result = std::panic::catch_unwind(move || {
+            let _guard =
+                TurnRunningGuard::try_acquire(&flag_for_panic).expect("re-acquire should succeed");
+            assert!(flag_for_panic.load(Ordering::SeqCst));
+            panic!("simulated turn panic");
+        });
+        assert!(result.is_err());
+        assert!(!flag.load(Ordering::SeqCst));
+
+        for lang in [Language::Es, Language::En] {
+            let msg = turn_already_running_message(lang);
+            assert!(!msg.trim().is_empty());
+            assert_no_technical_leaks(&msg);
+        }
     }
 
     fn assert_no_technical_leaks(msg: &str) {

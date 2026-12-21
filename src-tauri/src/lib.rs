@@ -7,7 +7,7 @@ pub mod storage;
 pub mod vision;
 pub mod voice;
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::Instant;
@@ -21,7 +21,7 @@ use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::agent::AgentOrchestrator;
@@ -41,6 +41,7 @@ struct EscapeHookContext {
 }
 
 static ESCAPE_HOOK_CONTEXT: OnceLock<EscapeHookContext> = OnceLock::new();
+static ESCAPE_DOWN: AtomicBool = AtomicBool::new(false);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -93,6 +94,7 @@ pub fn run() {
         tts_cancel: Arc::clone(&tts_cancel),
         control_border_active: Arc::clone(&control_border_active),
         highlight_active: Arc::clone(&highlight_active),
+        turn_running: Arc::new(AtomicBool::new(false)),
     };
 
     tauri::Builder::default()
@@ -254,6 +256,10 @@ fn start_escape_hook(
     });
 }
 
+fn should_record_escape(is_down: bool, was_down: bool) -> bool {
+    is_down && !was_down
+}
+
 unsafe extern "system" fn low_level_keyboard_proc(
     code: i32,
     wparam: WPARAM,
@@ -261,18 +267,60 @@ unsafe extern "system" fn low_level_keyboard_proc(
 ) -> LRESULT {
     if code >= 0 && lparam.0 != 0 {
         let msg_id = wparam.0 as u32;
-        if msg_id == WM_KEYDOWN || msg_id == WM_SYSKEYDOWN {
+        if msg_id == WM_KEYDOWN
+            || msg_id == WM_SYSKEYDOWN
+            || msg_id == WM_KEYUP
+            || msg_id == WM_SYSKEYUP
+        {
             let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             if kb.vkCode == u32::from(VK_ESCAPE.0) {
-                if let Some(ctx) = ESCAPE_HOOK_CONTEXT.get() {
-                    let now_ms = ctx.started_at.elapsed().as_millis() as u64;
-                    if ctx.abort_monitor.record_escape_press(now_ms) {
-                        let _ = ctx.notify_tx.try_send(());
+                if msg_id == WM_KEYDOWN || msg_id == WM_SYSKEYDOWN {
+                    let was_down = ESCAPE_DOWN.swap(true, Ordering::SeqCst);
+                    if should_record_escape(true, was_down) {
+                        if let Some(ctx) = ESCAPE_HOOK_CONTEXT.get() {
+                            let now_ms = ctx.started_at.elapsed().as_millis() as u64;
+                            if ctx.abort_monitor.record_escape_press(now_ms) {
+                                let _ = ctx.notify_tx.try_send(());
+                            }
+                        }
                     }
+                } else {
+                    ESCAPE_DOWN.store(false, Ordering::SeqCst);
                 }
             }
         }
     }
 
     CallNextHookEx(None, code, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_escape_keydown_is_suppressed_until_keyup() {
+        assert!(should_record_escape(true, false));
+        assert!(!should_record_escape(true, true));
+        assert!(!should_record_escape(false, true));
+        assert!(!should_record_escape(false, false));
+
+        let escape_down = AtomicBool::new(false);
+        let handle_key = |is_down: bool| -> bool {
+            if is_down {
+                let was_down = escape_down.swap(true, Ordering::SeqCst);
+                should_record_escape(true, was_down)
+            } else {
+                escape_down.store(false, Ordering::SeqCst);
+                false
+            }
+        };
+
+        // First press records; auto-repeat keydowns while held are ignored until keyup.
+        assert!(handle_key(true));
+        assert!(!handle_key(true));
+        assert!(!handle_key(true));
+        assert!(!handle_key(false));
+        assert!(handle_key(true));
+    }
 }
