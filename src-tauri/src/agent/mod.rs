@@ -322,6 +322,7 @@ impl AgentOrchestrator {
             let speech_tx_for_consumer = opts.speech_tx.clone();
             let metrics_for_consumer = opts.metrics.clone();
 
+            let stream_chat = mode != CompanionMode::Auto;
             let stream_fut = provider.stream_turn(request, cancel_for_stream, ev_tx);
             let consumer_fut = async move {
                 let mut chunker = SentenceChunker::new();
@@ -331,6 +332,9 @@ impl AgentOrchestrator {
                         StreamEvent::TextDelta(delta) => {
                             if let Some(ref m) = metrics_for_consumer {
                                 m.record_llm_first_token();
+                            }
+                            if !stream_chat {
+                                continue;
                             }
                             emit_for_consumer(AgentEvent::AssistantTextDelta(delta.clone()));
                             if let Some(ref stx) = speech_tx_for_consumer {
@@ -349,7 +353,7 @@ impl AgentOrchestrator {
                         StreamEvent::ToolCallStarted { .. } | StreamEvent::Completed(_) => {}
                     }
                 }
-                if !cancel_for_consumer.is_cancelled() {
+                if stream_chat && !cancel_for_consumer.is_cancelled() {
                     if let Some(tail) = chunker.finish() {
                         if let Some(ref stx) = speech_tx_for_consumer {
                             if let Some(ref m) = metrics_for_consumer {
@@ -374,12 +378,15 @@ impl AgentOrchestrator {
 
             let response = match stream_res {
                 Ok(resp) => {
+                    let tool_names: Vec<&str> =
+                        resp.tool_calls.iter().map(|t| t.name.as_str()).collect();
                     eprintln!(
-                        "[perf] llm={}ms model={} iter={} tools={}",
+                        "[perf] llm={}ms model={} iter={} tools={} [{}]",
                         llm_start.elapsed().as_millis(),
                         model_id,
                         llm_iterations_in_batch,
-                        resp.tool_calls.len()
+                        resp.tool_calls.len(),
+                        tool_names.join(",")
                     );
                     resp
                 }
@@ -423,7 +430,11 @@ impl AgentOrchestrator {
                     .unwrap_or_else(|| default_done_message(lang));
                 emit(AgentEvent::AssistantMessage {
                     text: text.clone(),
-                    speech: None,
+                    speech: if spoke_via_stream {
+                        None
+                    } else {
+                        Some(text.clone())
+                    },
                 });
                 self.record_text_turn(&user_text, &text);
                 emit(AgentEvent::ControlBorder(false));
@@ -2581,6 +2592,68 @@ mod tests {
         assert!(events.lock().unwrap().iter().any(|e| matches!(
             e,
             AgentEvent::AssistantMessage { text, .. } if text.contains("YouTube")
+        )));
+    }
+
+    #[tokio::test]
+    async fn auto_mode_suppresses_intermediate_chat_text_deltas_and_speaks_final_reply() {
+        let llm = Arc::new(MockLlm::with_responses(vec![
+            TurnResponse {
+                text: Some("Voy a hacer clic ahora...".into()),
+                tool_calls: vec![ToolCall {
+                    id: "tc_1".into(),
+                    name: "click".into(),
+                    arguments: json!({ "x_norm": 0.5, "y_norm": 0.5 }),
+                }],
+            },
+            TurnResponse {
+                text: Some("Listo, ya terminé.".into()),
+                tool_calls: vec![],
+            },
+        ]));
+        let screen = Arc::new(MockScreen::new());
+        let uia = Arc::new(MockUia::new(UiSnapshot {
+            window_title: "Chrome".into(),
+            is_elevated: false,
+            elements: vec![],
+            focused_is_password: false,
+        }));
+        let input = Arc::new(MockInput::new());
+        let abort = Arc::new(AbortMonitor::new());
+        let orch = AgentOrchestrator::new(llm, screen, uia, input, abort, 999);
+
+        let (speech_tx, mut speech_rx) = mpsc::channel(8);
+        let (events, emit) = event_collector();
+        orch.run_turn_with_options(
+            "Hace clic y termina".into(),
+            CompanionMode::Auto,
+            Language::Es,
+            "deepseek-v4.1-flash".into(),
+            MouseSpeed::Normal,
+            emit,
+            TurnOptions {
+                cancel: CancellationToken::new(),
+                speech_tx: Some(speech_tx),
+                metrics: None,
+            },
+        )
+        .await;
+
+        let captured = events.lock().unwrap().clone();
+        assert!(
+            !captured
+                .iter()
+                .any(|e| matches!(e, AgentEvent::AssistantTextDelta(_))),
+            "auto mode must not stream intermediate chat text deltas"
+        );
+        assert!(
+            speech_rx.try_recv().is_err(),
+            "auto mode must not stream intermediate narration into TTS"
+        );
+        assert!(captured.iter().any(|e| matches!(
+            e,
+            AgentEvent::AssistantMessage { text, speech: Some(s) }
+                if text == "Listo, ya terminé." && s == "Listo, ya terminé."
         )));
     }
 }
