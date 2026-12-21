@@ -74,6 +74,7 @@ function stateBadgeClass(state: AgentState): string {
 export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProps) {
   const [agentState, setAgentState] = useState<AgentState>("idle");
   const [lastMessage, setLastMessage] = useState<AgentMessagePayload | null>(null);
+  const [lastUserText, setLastUserText] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<ConfirmationRequestPayload | null>(
     null,
   );
@@ -144,6 +145,7 @@ export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProp
     const trimmed = inputText.trim();
     if (!trimmed) return;
     setErrorMessage(null);
+    setLastUserText(trimmed);
     setInputText("");
     try {
       await sendTextMessage(trimmed);
@@ -177,6 +179,7 @@ export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProp
       setRecording(false);
       const trimmed = transcript.trim();
       if (trimmed) {
+        setLastUserText(trimmed);
         await sendTextMessage(trimmed);
       } else {
         setAgentState("idle");
@@ -376,7 +379,13 @@ export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProp
       )}
 
       {/* Assistant message area */}
-      <main className="flex-1 rounded-xl border border-stone-200 bg-white p-3 text-sm leading-relaxed text-stone-800">
+      <main className="flex-1 space-y-2 rounded-xl border border-stone-200 bg-white p-3 text-sm leading-relaxed text-stone-800">
+        {lastUserText && (
+          <p className="rounded-lg bg-stone-100 px-2.5 py-1.5 text-xs text-stone-700">
+            <span className="font-semibold">{dict.dock.youSaidLabel} </span>
+            {lastUserText}
+          </p>
+        )}
         {lastMessage ? (
           <p className="whitespace-pre-wrap">{lastMessage.text}</p>
         ) : (

@@ -95,6 +95,7 @@ export const en: TranslationDict = {
       `Available allowance — Recent: ${rolling}% · Weekly: ${weekly}% · Monthly: ${monthly}%`,
     welcomeHint:
       "Tell me what you want to do on your computer. In \"Guide me\" I'll point out each step without moving your mouse.",
+    youSaidLabel: "You:",
     confirmation: {
       title: "Please confirm this action",
       reasonLabel: "Reason:",

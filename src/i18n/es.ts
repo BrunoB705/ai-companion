@@ -81,6 +81,7 @@ export interface TranslationDict {
     quotaRemaining: (percent: number) => string;
     quotaTooltip: (rolling: number, weekly: number, monthly: number) => string;
     welcomeHint: string;
+    youSaidLabel: string;
     confirmation: {
       title: string;
       reasonLabel: string;
@@ -223,6 +224,7 @@ export const es: TranslationDict = {
       `Uso disponible — Reciente: ${rolling}% · Semana: ${weekly}% · Mes: ${monthly}%`,
     welcomeHint:
       "Cuéntame qué quieres hacer en tu computadora. En «Guíame» te indico cada paso sin tocar tu ratón.",
+    youSaidLabel: "Tú:",
     confirmation: {
       title: "Necesito tu confirmación",
       reasonLabel: "Motivo:",

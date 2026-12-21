@@ -48,9 +48,28 @@ fn resample_to_16k_mono(samples: &[f32], channels: usize, input_sample_rate: u32
 
     let mut mono = Vec::with_capacity(frame_count);
     let inv_ch = 1.0 / channels as f32;
+    let mut peak = 0.0_f32;
     for frame in samples.chunks_exact(channels) {
         let sum: f32 = frame.iter().copied().sum();
-        mono.push(sum * inv_ch);
+        let sample = sum * inv_ch;
+        let abs = sample.abs();
+        if abs > peak {
+            peak = abs;
+        }
+        mono.push(sample);
+    }
+
+    // Gently boost quiet microphones so Whisper hears consonants clearly,
+    // without amplifying pure silence or clipping normal speech.
+    let gain = if peak > 0.01 && peak < 0.5 {
+        (0.85 / peak).min(12.0)
+    } else {
+        1.0
+    };
+    if gain > 1.0 {
+        for s in &mut mono {
+            *s = (*s * gain).clamp(-1.0, 1.0);
+        }
     }
 
     let to_i16 = |s: f32| -> i16 {
@@ -306,5 +325,16 @@ mod tests {
         assert_eq!(i16::from_le_bytes(wav[48..50].try_into().unwrap()), -1000);
         assert_eq!(i16::from_le_bytes(wav[50..52].try_into().unwrap()), i16::MAX);
         assert_eq!(i16::from_le_bytes(wav[52..54].try_into().unwrap()), i16::MIN);
+    }
+
+    #[test]
+    fn resample_boosts_quiet_speech_and_keeps_silence_flat() {
+        let quiet = vec![0.1_f32, -0.1, 0.05, -0.05];
+        let boosted = resample_to_16k_mono(&quiet, 1, 16_000);
+        assert!(boosted[0] > 20_000, "expected quiet speech to be boosted, got {}", boosted[0]);
+
+        let silence = vec![0.002_f32, -0.002, 0.0, 0.001];
+        let flat = resample_to_16k_mono(&silence, 1, 16_000);
+        assert!(flat[0].abs() < 200, "expected silence to stay quiet, got {}", flat[0]);
     }
 }
