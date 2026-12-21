@@ -67,6 +67,7 @@ export interface TranslationDict {
       awaitingConfirmation: string;
       acting: string;
       verifying: string;
+      speaking: string;
       aborted: string;
     };
     micStart: string;
@@ -216,6 +217,7 @@ export const es: TranslationDict = {
       awaitingConfirmation: "Esperando tu confirmación",
       acting: "Actuando...",
       verifying: "Comprobando...",
+      speaking: "Hablando...",
       aborted: "Detenido",
     },
     micStart: "Hablar",

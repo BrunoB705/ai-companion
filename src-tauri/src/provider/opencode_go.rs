@@ -1,17 +1,20 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER, USER_AGENT};
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::provider::{
-    ChatMessage, ContentPart, LlmProvider, MessageContent, ProviderError, ToolCall, ToolDefinition,
-    TurnRequest, TurnResponse, UsageSnapshot, VisionModelInfo,
+    ChatMessage, ContentPart, LlmProvider, MessageContent, ProviderError, StreamEvent, ToolCall,
+    ToolDefinition, TurnRequest, TurnResponse, UsageSnapshot, VisionModelInfo,
 };
 use crate::storage::ReasoningMode;
 
@@ -91,6 +94,40 @@ impl OpenCodeGoProvider {
 
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
+    }
+
+    fn build_completion_request(&self, req: TurnRequest, stream: bool) -> (String, ChatCompletionRequest) {
+        let mut messages = Vec::with_capacity(req.messages.len() + 1);
+        if !req.system_prompt.is_empty() {
+            messages.push(WireMessage {
+                role: "system".into(),
+                content: Some(Value::String(req.system_prompt)),
+                tool_calls: None,
+                tool_call_id: None,
+            });
+        }
+        messages.extend(req.messages.into_iter().map(to_wire_message));
+
+        let (tools, tool_choice) = if req.tools.is_empty() {
+            (None, None)
+        } else {
+            (
+                Some(req.tools.into_iter().map(to_wire_tool).collect()),
+                Some("auto"),
+            )
+        };
+
+        let reasoning_effort = self.preferred_reasoning_effort(&req.model_id);
+        let body = ChatCompletionRequest {
+            model: req.model_id,
+            messages,
+            tools,
+            tool_choice,
+            max_tokens: req.max_tokens,
+            reasoning_effort,
+            stream: if stream { Some(true) } else { None },
+        };
+        (req.session_id, body)
     }
 
     async fn check_response(&self, response: Response) -> Result<Response, ProviderError> {
@@ -201,42 +238,14 @@ impl LlmProvider for OpenCodeGoProvider {
     }
 
     async fn complete_turn(&self, req: TurnRequest) -> Result<TurnResponse, ProviderError> {
-        let mut messages = Vec::with_capacity(req.messages.len() + 1);
-        if !req.system_prompt.is_empty() {
-            messages.push(WireMessage {
-                role: "system".into(),
-                content: Some(Value::String(req.system_prompt)),
-                tool_calls: None,
-                tool_call_id: None,
-            });
-        }
-        messages.extend(req.messages.into_iter().map(to_wire_message));
-
-        let (tools, tool_choice) = if req.tools.is_empty() {
-            (None, None)
-        } else {
-            (
-                Some(req.tools.into_iter().map(to_wire_tool).collect()),
-                Some("auto"),
-            )
-        };
-
-        let reasoning_effort = self.preferred_reasoning_effort(&req.model_id);
-        let body = ChatCompletionRequest {
-            model: req.model_id,
-            messages,
-            tools,
-            tool_choice,
-            max_tokens: req.max_tokens,
-            reasoning_effort,
-        };
+        let (session_id, body) = self.build_completion_request(req, false);
 
         let response = self
             .client
             .post(self.url("/openai/v1/chat/completions"))
             .bearer_auth(&self.api_key)
             .header(USER_AGENT, APP_USER_AGENT)
-            .header(SESSION_HEADER, req.session_id)
+            .header(SESSION_HEADER, session_id)
             .json(&body)
             .send()
             .await
@@ -257,12 +266,7 @@ impl LlmProvider for OpenCodeGoProvider {
         let raw_tool_calls = choice.message.tool_calls.unwrap_or_default();
         let mut tool_calls = Vec::with_capacity(raw_tool_calls.len());
         for tc in raw_tool_calls {
-            let arguments = if tc.function.arguments.trim().is_empty() {
-                Value::Object(serde_json::Map::new())
-            } else {
-                serde_json::from_str(&tc.function.arguments)
-                    .map_err(|err| ProviderError::Unexpected(err.to_string()))?
-            };
+            let arguments = parse_tool_arguments(&tc.function.arguments)?;
             tool_calls.push(ToolCall {
                 id: tc.id,
                 name: tc.function.name,
@@ -276,11 +280,178 @@ impl LlmProvider for OpenCodeGoProvider {
         })
     }
 
+    async fn stream_turn(
+        &self,
+        req: TurnRequest,
+        cancel: CancellationToken,
+        tx: mpsc::Sender<StreamEvent>,
+    ) -> Result<TurnResponse, ProviderError> {
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+
+        let (session_id, body) = self.build_completion_request(req, true);
+        let send_fut = self
+            .client
+            .post(self.url("/openai/v1/chat/completions"))
+            .bearer_auth(&self.api_key)
+            .header(USER_AGENT, APP_USER_AGENT)
+            .header(SESSION_HEADER, session_id)
+            .json(&body)
+            .send();
+
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            res = send_fut => res.map_err(|err| ProviderError::Network(err.to_string()))?,
+        };
+
+        let response = self.check_response(response).await?;
+        let mut byte_stream = response.bytes_stream();
+        let mut line_buf: Vec<u8> = Vec::new();
+        let mut full_text = String::new();
+        let mut partial_calls: BTreeMap<usize, PartialToolCall> = BTreeMap::new();
+        let mut saw_done = false;
+
+        while !saw_done {
+            let next_chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                chunk = byte_stream.next() => chunk,
+            };
+
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
+            let chunk = chunk_res.map_err(|err| ProviderError::Network(err.to_string()))?;
+            line_buf.extend_from_slice(&chunk);
+
+            while let Some(newline_pos) = line_buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = line_buf.drain(..=newline_pos).collect();
+                let line = String::from_utf8_lossy(&raw_line);
+                if process_sse_line(&line, &mut full_text, &mut partial_calls, &tx).await? {
+                    saw_done = true;
+                    break;
+                }
+            }
+        }
+
+        if !saw_done && !line_buf.is_empty() {
+            let tail = String::from_utf8_lossy(&line_buf);
+            let _ = process_sse_line(&tail, &mut full_text, &mut partial_calls, &tx).await?;
+        }
+
+        let mut tool_calls = Vec::with_capacity(partial_calls.len());
+        for (_, partial) in partial_calls {
+            let arguments = parse_tool_arguments(&partial.arguments)?;
+            tool_calls.push(ToolCall {
+                id: partial.id,
+                name: partial.name,
+                arguments,
+            });
+        }
+
+        let resp = TurnResponse {
+            text: if full_text.is_empty() {
+                None
+            } else {
+                Some(full_text)
+            },
+            tool_calls,
+        };
+        let _ = tx.send(StreamEvent::Completed(resp.clone())).await;
+        Ok(resp)
+    }
+
     fn set_reasoning_mode(&self, mode: ReasoningMode) {
         if let Ok(mut guard) = self.reasoning_mode.lock() {
             *guard = mode;
         }
     }
+}
+
+fn parse_tool_arguments(raw: &str) -> Result<Value, ProviderError> {
+    if raw.trim().is_empty() {
+        Ok(Value::Object(serde_json::Map::new()))
+    } else {
+        serde_json::from_str(raw).map_err(|err| ProviderError::Unexpected(err.to_string()))
+    }
+}
+
+#[derive(Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+    started_emitted: bool,
+}
+
+async fn process_sse_line(
+    raw_line: &str,
+    full_text: &mut String,
+    partial_calls: &mut BTreeMap<usize, PartialToolCall>,
+    tx: &mpsc::Sender<StreamEvent>,
+) -> Result<bool, ProviderError> {
+    let line = raw_line.trim_end_matches(&['\r', '\n'][..]);
+    if line.is_empty() || line.starts_with(':') {
+        return Ok(false);
+    }
+    let Some(after_data) = line.strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let data = after_data.strip_prefix(' ').unwrap_or(after_data).trim();
+    if data.is_empty() {
+        return Ok(false);
+    }
+    if data == "[DONE]" {
+        return Ok(true);
+    }
+
+    let chunk: ChatCompletionChunk = serde_json::from_str(data)
+        .map_err(|err| ProviderError::Unexpected(format!("invalid SSE chunk: {err}")))?;
+    let Some(choice) = chunk.choices.into_iter().next() else {
+        return Ok(false);
+    };
+
+    if let Some(content) = choice.delta.content {
+        if !content.is_empty() {
+            full_text.push_str(&content);
+            let _ = tx.send(StreamEvent::TextDelta(content)).await;
+        }
+    }
+
+    if let Some(deltas) = choice.delta.tool_calls {
+        for tc_delta in deltas {
+            let entry = partial_calls.entry(tc_delta.index).or_default();
+            if let Some(id) = tc_delta.id {
+                if !id.is_empty() {
+                    entry.id = id;
+                }
+            }
+            if let Some(func) = tc_delta.function {
+                if let Some(name) = func.name {
+                    if !name.is_empty() {
+                        entry.name.push_str(&name);
+                    }
+                }
+                if let Some(args) = func.arguments {
+                    entry.arguments.push_str(&args);
+                }
+            }
+            if !entry.started_emitted && !entry.name.is_empty() {
+                entry.started_emitted = true;
+                let _ = tx
+                    .send(StreamEvent::ToolCallStarted {
+                        index: tc_delta.index,
+                        id: entry.id.clone(),
+                        name: entry.name.clone(),
+                    })
+                    .await;
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 fn extract_retry_after(headers: &HeaderMap<HeaderValue>) -> Option<String> {
@@ -507,6 +678,8 @@ struct ChatCompletionRequest {
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -566,6 +739,44 @@ struct ChatChoiceMessage {
     content: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<WireToolCall>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionChunk {
+    #[serde(default)]
+    choices: Vec<ChatChunkChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChunkChoice {
+    #[serde(default)]
+    delta: ChatChunkDelta,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ChatChunkDelta {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<WireToolCallDelta>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireToolCallDelta {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<WireToolCallFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireToolCallFunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
 }
 
 #[cfg(test)]
@@ -1017,5 +1228,152 @@ mod tests {
         assert_eq!(provider.preferred_reasoning_effort("deepseek-v4.1-flash"), Some("low"));
         provider.set_reasoning_mode(ReasoningMode::High);
         assert_eq!(provider.preferred_reasoning_effort("hy4-flash"), Some("high"));
+    }
+
+    #[tokio::test]
+    async fn streams_text_deltas_with_utf8_and_parses_fragmented_tool_calls() {
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            ": keep-alive comment\n",
+            "\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"¡Hola \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"español! \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"click\",\"arguments\":\"{\\\"x_norm\\\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\":0.5,\\\"y_norm\\\":0.25}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"function\":{\"name\":\"finish\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/openai/v1/chat/completions"))
+            .and(body_partial_json(json!({
+                "model": "deepseek-v4.1-flash",
+                "stream": true
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = OpenCodeGoProvider::with_base_url("test-key".into(), server.uri());
+        let (tx, mut rx) = mpsc::channel(16);
+        let resp = provider
+            .stream_turn(
+                TurnRequest {
+                    model_id: "deepseek-v4.1-flash".into(),
+                    session_id: Uuid::new_v4().to_string(),
+                    system_prompt: "Helper".into(),
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: Some(MessageContent::Text("Hola".into())),
+                        tool_calls: vec![],
+                        tool_call_id: None,
+                    }],
+                    tools: vec![],
+                    max_tokens: Some(256),
+                },
+                CancellationToken::new(),
+                tx,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.text.as_deref(), Some("¡Hola español! "));
+        assert_eq!(resp.tool_calls.len(), 2);
+        assert_eq!(resp.tool_calls[0].id, "call_1");
+        assert_eq!(resp.tool_calls[0].name, "click");
+        assert_eq!(
+            resp.tool_calls[0].arguments,
+            json!({ "x_norm": 0.5, "y_norm": 0.25 })
+        );
+        assert_eq!(resp.tool_calls[1].id, "call_2");
+        assert_eq!(resp.tool_calls[1].name, "finish");
+        assert_eq!(resp.tool_calls[1].arguments, json!({}));
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(matches!(&events[0], StreamEvent::TextDelta(t) if t == "¡Hola "));
+        assert!(matches!(&events[1], StreamEvent::TextDelta(t) if t == "español! "));
+        assert!(matches!(
+            &events[2],
+            StreamEvent::ToolCallStarted { index: 0, id, name } if id == "call_1" && name == "click"
+        ));
+        assert!(matches!(
+            &events[3],
+            StreamEvent::ToolCallStarted { index: 1, id, name } if id == "call_2" && name == "finish"
+        ));
+        assert!(matches!(events.last(), Some(StreamEvent::Completed(_))));
+    }
+
+    #[tokio::test]
+    async fn stream_turn_handles_mid_utf8_chunk_split_and_cancellation() {
+        let mut raw_bytes = Vec::new();
+        let line = "data: {\"choices\":[{\"delta\":{\"content\":\"Café\"}}]}\n\ndata: [DONE]\n\n";
+        raw_bytes.extend_from_slice(line.as_bytes());
+        let mut full_text = String::new();
+        let mut partials = BTreeMap::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let done = process_sse_line(
+            std::str::from_utf8(&raw_bytes[..line.find('\n').unwrap() + 1]).unwrap(),
+            &mut full_text,
+            &mut partials,
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert!(!done);
+        assert_eq!(full_text, "Café");
+        assert!(matches!(rx.try_recv(), Ok(StreamEvent::TextDelta(s)) if s == "Café"));
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/openai/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(5))
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string("data: [DONE]\n\n"),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = OpenCodeGoProvider::with_base_url("test-key".into(), server.uri());
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_trigger.cancel();
+        });
+
+        let (tx2, _rx2) = mpsc::channel(4);
+        let started = std::time::Instant::now();
+        let err = provider
+            .stream_turn(
+                TurnRequest {
+                    model_id: "deepseek-v4.1-flash".into(),
+                    session_id: Uuid::new_v4().to_string(),
+                    system_prompt: "Helper".into(),
+                    messages: vec![ChatMessage {
+                        role: "user".into(),
+                        content: Some(MessageContent::Text("Hola".into())),
+                        tool_calls: vec![],
+                        tool_call_id: None,
+                    }],
+                    tools: vec![],
+                    max_tokens: None,
+                },
+                cancel,
+                tx2,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, ProviderError::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

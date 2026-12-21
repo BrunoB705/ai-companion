@@ -79,6 +79,7 @@ export const en: TranslationDict = {
       awaitingConfirmation: "Waiting for your confirmation",
       acting: "Working...",
       verifying: "Checking...",
+      speaking: "Speaking...",
       aborted: "Stopped",
     },
     micStart: "Speak",

@@ -57,7 +57,27 @@ export type AgentState =
   | "awaitingConfirmation"
   | "acting"
   | "verifying"
+  | "speaking"
   | "aborted";
+
+export interface LatencyPercentiles {
+  count: number;
+  p50Ms: number;
+  p95Ms: number;
+}
+
+export interface LatencySummary {
+  totalTurns: number;
+  cancelledTurns: number;
+  cacheHits: number;
+  stt: LatencyPercentiles;
+  context: LatencyPercentiles;
+  llmTtft: LatencyPercentiles;
+  llmTotal: LatencyPercentiles;
+  firstSentence: LatencyPercentiles;
+  ttsSynthFirst: LatencyPercentiles;
+  timeToFirstAudio: LatencyPercentiles;
+}
 
 export interface AgentMessagePayload {
   text: string;
@@ -144,6 +164,10 @@ export function getVoicePackStatus(): Promise<VoicePackStatus> {
   return invoke<VoicePackStatus>("get_voice_pack_status");
 }
 
+export function getLatencySummary(): Promise<LatencySummary> {
+  return invoke<LatencySummary>("get_latency_summary");
+}
+
 export function setDockSize(width: number, height: number): Promise<void> {
   return invoke<void>("set_dock_size", { width, height }).catch(() => {
     // Ignore when running outside the Tauri runtime (e.g. unit tests or browser preview).
@@ -152,6 +176,10 @@ export function setDockSize(width: number, height: number): Promise<void> {
 
 export function onAgentState(cb: (state: AgentState) => void): Promise<UnlistenFn> {
   return listen<AgentState>("agent:state", (event) => cb(event.payload));
+}
+
+export function onAgentTextDelta(cb: (delta: string) => void): Promise<UnlistenFn> {
+  return listen<string>("agent:text_delta", (event) => cb(event.payload));
 }
 
 export function onAgentMessage(

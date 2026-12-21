@@ -1,3 +1,5 @@
+pub mod chunker;
+pub mod metrics;
 pub mod models;
 pub mod recorder;
 pub mod stt_whisper;
@@ -13,6 +15,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::storage::Language;
 
+pub use chunker::{clean_for_speech, SentenceChunker};
+pub use metrics::{
+    compute_summary, read_jsonl, LatencyPercentiles, LatencySummary, TurnLatencyRecord,
+    TurnLatencyTracker,
+};
 pub use models::{
     VoiceAssetSpec, VoiceModelManager, PIPER_EN_US_CONFIG, PIPER_EN_US_MODEL, PIPER_ES_ES_CONFIG,
     PIPER_ES_ES_MODEL, WHISPER_BASE_SPEC,
@@ -58,6 +65,38 @@ pub trait TtsEngine: Send + Sync {
         voice_id: &str,
         cancel: CancellationToken,
     ) -> Result<(), VoiceError>;
+
+    /// Abre una sesión de síntesis incremental: acepta oraciones por canal
+    /// y notifica cuando se reproduce el primer audio y al finalizar la cola.
+    async fn speak_stream(
+        &self,
+        voice_id: &str,
+        mut sentences: tokio::sync::mpsc::Receiver<String>,
+        cancel: CancellationToken,
+        mut on_first_audio: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), VoiceError> {
+        while let Some(sentence) = sentences.recv().await {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            if sentence.trim().is_empty() {
+                continue;
+            }
+            if let Some(cb) = on_first_audio.take() {
+                cb();
+            }
+            self.speak(&sentence, voice_id, cancel.clone()).await?;
+        }
+        Ok(())
+    }
+
+    /// Precalienta el worker con la voz configurada al iniciar la app o cambiar voz.
+    fn warmup(&self, _voice_id: &str) {}
+
+    /// Indica si actualmente se está reproduciendo audio del asistente.
+    fn is_speaking(&self) -> bool {
+        false
+    }
 }
 
 /// Busca un ejecutable sidecar en:

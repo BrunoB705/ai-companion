@@ -1,6 +1,7 @@
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use xcap::Monitor;
 
-use crate::agent::{AgentEvent, AgentOrchestrator, AgentState};
+use crate::agent::{AgentEvent, AgentOrchestrator, AgentState, TurnOptions};
 use crate::input::AbortMonitor;
 use crate::provider::opencode_go::OpenCodeGoProvider;
 use crate::provider::{
@@ -21,9 +22,9 @@ use crate::provider::{
 use crate::storage::{AppSettings, Language, SecretStore, SettingsStore};
 use crate::vision::{MonitorGeometry, Rect};
 use crate::voice::{
-    AudioRecorder, SttEngine, TtsEngine, VoiceError, VoiceModelManager, VoicePackStatus,
-    PIPER_EN_US_CONFIG, PIPER_EN_US_MODEL, PIPER_ES_ES_CONFIG, PIPER_ES_ES_MODEL,
-    WHISPER_BASE_SPEC,
+    compute_summary, read_jsonl, AudioRecorder, LatencySummary, SttEngine, TtsEngine,
+    TurnLatencyTracker, VoiceError, VoiceModelManager, VoicePackStatus, PIPER_EN_US_CONFIG,
+    PIPER_EN_US_MODEL, PIPER_ES_ES_CONFIG, PIPER_ES_ES_MODEL, WHISPER_BASE_SPEC,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -105,6 +106,8 @@ pub struct AppState {
     pub stt: Arc<dyn SttEngine>,
     pub tts: Arc<dyn TtsEngine>,
     pub tts_cancel: Arc<Mutex<CancellationToken>>,
+    pub turn_cancel: Arc<Mutex<CancellationToken>>,
+    pub last_voice_timing: Arc<Mutex<Option<(Instant, u64)>>>,
     pub(crate) control_border_active: Arc<AtomicBool>,
     pub(crate) highlight_active: Arc<AtomicBool>,
     pub(crate) turn_running: Arc<AtomicBool>,
@@ -358,11 +361,16 @@ pub async fn stop_voice_input(state: State<'_, AppState>) -> Result<String, Stri
         .map_err(|_| format_voice_error(&VoiceError::Audio("join failed".into()), lang))?
         .map_err(|err| format_voice_error(&err, lang))?;
 
-    state
+    let t_eot = Instant::now();
+    let stt_start = Instant::now();
+    let transcript = state
         .stt
         .transcribe(wav_bytes, lang)
         .await
-        .map_err(|err| format_voice_error(&err, lang))
+        .map_err(|err| format_voice_error(&err, lang))?;
+    let stt_ms = stt_start.elapsed().as_millis() as u64;
+    *lock_unpoisoned(&state.last_voice_timing) = Some((t_eot, stt_ms));
+    Ok(transcript)
 }
 
 #[tauri::command]
@@ -392,10 +400,17 @@ pub fn stop_agent(app: AppHandle, state: State<'_, AppState>) -> Result<(), Stri
         &app,
         &state.orchestrator,
         &state.tts_cancel,
+        &state.turn_cancel,
         &state.control_border_active,
         &state.highlight_active,
     );
     Ok(())
+}
+
+#[tauri::command]
+pub fn get_latency_summary() -> LatencySummary {
+    let records = read_jsonl(&TurnLatencyTracker::default_log_path());
+    compute_summary(&records)
 }
 
 #[tauri::command]
@@ -444,10 +459,12 @@ pub(crate) fn emergency_stop(
     app: &AppHandle,
     orchestrator: &AgentOrchestrator,
     tts_cancel: &Mutex<CancellationToken>,
+    turn_cancel: &Mutex<CancellationToken>,
     control_border_active: &AtomicBool,
     highlight_active: &AtomicBool,
 ) {
     orchestrator.abort();
+    cancel_tts(turn_cancel);
     cancel_tts(tts_cancel);
     control_border_active.store(false, Ordering::SeqCst);
     highlight_active.store(false, Ordering::SeqCst);
@@ -491,21 +508,64 @@ fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(
     let turn_guard = TurnRunningGuard::try_acquire(&state.turn_running)
         .ok_or_else(|| turn_already_running_message(lang))?;
 
-    cancel_tts(&state.tts_cancel);
+    let voice_timing = lock_unpoisoned(&state.last_voice_timing)
+        .take()
+        .filter(|(t_eot, _)| t_eot.elapsed() < Duration::from_secs(5));
+    let (t_eot, turn_mode) = match voice_timing {
+        Some((ts, _)) => (ts, "ptt"),
+        None => (Instant::now(), "text"),
+    };
+    let metrics = TurnLatencyTracker::new(turn_mode, &model_id, t_eot);
+    if let Some((_, stt_ms)) = voice_timing {
+        metrics.set_stt_ms(stt_ms);
+    }
+
+    let turn_token = replace_tts_token(&state.turn_cancel);
+    let tts_token = replace_tts_token(&state.tts_cancel);
+    let (speech_tx, speech_rx) = tokio::sync::mpsc::channel::<String>(32);
 
     let orchestrator = Arc::clone(&state.orchestrator);
     let tts = Arc::clone(&state.tts);
-    let tts_cancel = Arc::clone(&state.tts_cancel);
+    let tts_cancel_for_emit = Arc::clone(&state.tts_cancel);
     let control_border_active = Arc::clone(&state.control_border_active);
     let highlight_active = Arc::clone(&state.highlight_active);
     let voice_id = settings.voice_id;
     let mode = settings.mode;
     let speed = settings.mouse_speed;
     let app_handle = app.clone();
+    let last_terminal_state = Arc::new(Mutex::new(AgentState::Idle));
+    let spoke_started = Arc::new(AtomicBool::new(false));
 
+    // Spawn warm streaming TTS consumer bound to this turn's token.
+    let tts_engine_stream = Arc::clone(&tts);
+    let tts_voice_stream = voice_id.clone();
+    let tts_token_stream = tts_token.clone();
+    let tts_metrics = Arc::clone(&metrics);
+    let tts_app_handle = app.clone();
+    let spoke_started_for_cb = Arc::clone(&spoke_started);
+    let tts_task = tauri::async_runtime::spawn(async move {
+        let on_first_audio: Box<dyn FnOnce() + Send> = Box::new(move || {
+            spoke_started_for_cb.store(true, Ordering::SeqCst);
+            tts_metrics.record_first_audio();
+            let _ = tts_app_handle.emit("agent:state", AgentState::Speaking);
+        });
+        if let Err(err) = tts_engine_stream
+            .speak_stream(&tts_voice_stream, speech_rx, tts_token_stream, Some(on_first_audio))
+            .await
+        {
+            eprintln!("TTS stream playback skipped/failed: {err}");
+        }
+    });
+
+    let emit_speech_tx = speech_tx.clone();
+    let terminal_state_for_emit = Arc::clone(&last_terminal_state);
     let emit: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(move |event| match event {
         AgentEvent::StateChanged(agent_state) => {
+            *lock_unpoisoned(&terminal_state_for_emit) = agent_state;
             let _ = app_handle.emit("agent:state", agent_state);
+        }
+        AgentEvent::AssistantTextDelta(delta) => {
+            let _ = app_handle.emit("agent:text_delta", delta);
         }
         AgentEvent::AssistantMessage { text, speech } => {
             let speech_to_play = speech.clone().filter(|s| !s.trim().is_empty());
@@ -514,14 +574,16 @@ fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(
                 AssistantMessagePayload { text, speech },
             );
             if let Some(speak_text) = speech_to_play {
-                let token = replace_tts_token(&tts_cancel);
-                let tts_engine = Arc::clone(&tts);
-                let voice = voice_id.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(err) = tts_engine.speak(&speak_text, &voice, token).await {
-                        eprintln!("TTS playback skipped/failed: {err}");
-                    }
-                });
+                if emit_speech_tx.try_send(speak_text.clone()).is_err() {
+                    let token = replace_tts_token(&tts_cancel_for_emit);
+                    let tts_engine = Arc::clone(&tts);
+                    let voice = voice_id.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(err) = tts_engine.speak(&speak_text, &voice, token).await {
+                            eprintln!("TTS playback skipped/failed: {err}");
+                        }
+                    });
+                }
             }
         }
         AgentEvent::ConfirmationRequested {
@@ -583,11 +645,34 @@ fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(
         }
     });
 
+    let metrics_for_log = Arc::clone(&metrics);
+    let app_for_finish = app.clone();
+    let final_state_ref = Arc::clone(&last_terminal_state);
+    let opts = TurnOptions {
+        cancel: turn_token.clone(),
+        speech_tx: Some(speech_tx),
+        metrics: Some(metrics),
+    };
+
     tauri::async_runtime::spawn(async move {
         let _turn_guard = turn_guard;
         orchestrator
-            .run_turn(trimmed, mode, lang, model_id, speed, emit)
+            .run_turn_with_options(trimmed, mode, lang, model_id, speed, emit, opts)
             .await;
+
+        let _ = tts_task.await;
+
+        let final_state = *lock_unpoisoned(&final_state_ref);
+        if spoke_started.load(Ordering::SeqCst)
+            && matches!(final_state, AgentState::Idle | AgentState::Speaking)
+            && !turn_token.is_cancelled()
+        {
+            let _ = app_for_finish.emit("agent:state", AgentState::Idle);
+        }
+
+        if let Err(err) = metrics_for_log.append_jsonl(&TurnLatencyTracker::default_log_path()) {
+            eprintln!("No se pudo guardar métrica de latencia: {err}");
+        }
     });
 
     Ok(())

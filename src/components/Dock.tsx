@@ -6,6 +6,7 @@ import {
   onAgentError,
   onAgentMessage,
   onAgentState,
+  onAgentTextDelta,
   respondConfirmation,
   sendTextMessage,
   startVoiceInput,
@@ -31,6 +32,7 @@ const STOP_VISIBLE_STATES = new Set<AgentState>([
   "thinking",
   "capturing",
   "verifying",
+  "speaking",
 ]);
 
 function computeRemainingPercent(usage: UsageSnapshot): {
@@ -57,6 +59,7 @@ function stateBadgeClass(state: AgentState): string {
     case "verifying":
       return "bg-amber-100 text-amber-900 border-amber-300";
     case "guiding":
+    case "speaking":
       return "bg-emerald-100 text-emerald-900 border-emerald-300";
     case "awaitingConfirmation":
       return "bg-orange-100 text-orange-950 border-orange-300";
@@ -74,6 +77,7 @@ function stateBadgeClass(state: AgentState): string {
 export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProps) {
   const [agentState, setAgentState] = useState<AgentState>("idle");
   const [lastMessage, setLastMessage] = useState<AgentMessagePayload | null>(null);
+  const [streamingText, setStreamingText] = useState("");
   const [lastUserText, setLastUserText] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<ConfirmationRequestPayload | null>(
     null,
@@ -113,7 +117,15 @@ export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProp
     );
 
     register(
+      onAgentTextDelta((delta) => {
+        setStreamingText((prev) => prev + delta);
+        setErrorMessage(null);
+      }),
+    );
+
+    register(
       onAgentMessage((payload) => {
+        setStreamingText("");
         setLastMessage(payload);
         setErrorMessage(null);
       }),
@@ -145,6 +157,7 @@ export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProp
     const trimmed = inputText.trim();
     if (!trimmed) return;
     setErrorMessage(null);
+    setStreamingText("");
     setLastUserText(trimmed);
     setInputText("");
     try {
@@ -386,7 +399,9 @@ export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProp
             {lastUserText}
           </p>
         )}
-        {lastMessage ? (
+        {streamingText ? (
+          <p className="whitespace-pre-wrap">{streamingText}</p>
+        ) : lastMessage ? (
           <p className="whitespace-pre-wrap">{lastMessage.text}</p>
         ) : (
           <p className="text-stone-600">{dict.dock.welcomeHint}</p>

@@ -33,7 +33,9 @@ use crate::provider::LlmProvider;
 use crate::storage::{KeyringSecretStore, Language, SecretStore, SettingsStore};
 use crate::vision::capture::ActiveMonitorCapture;
 use crate::vision::uia::WindowsUiaReader;
-use crate::voice::{AudioRecorder, PiperSidecarTts, VoiceModelManager, WhisperSidecarStt};
+use crate::voice::{
+    AudioRecorder, PiperSidecarTts, TtsEngine, VoiceModelManager, WhisperSidecarStt,
+};
 
 struct EscapeHookContext {
     abort_monitor: Arc<AbortMonitor>,
@@ -59,6 +61,7 @@ pub fn run() {
     };
 
     let initial_reasoning_mode = initial_settings.reasoning_mode;
+    let initial_voice_id = initial_settings.voice_id.clone();
     let secret_store: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::new());
     let initial_provider: Option<Arc<dyn LlmProvider>> = secret_store
         .get_api_key()
@@ -90,7 +93,10 @@ pub fn run() {
     let recorder = Arc::new(AudioRecorder::new());
     let stt = Arc::new(WhisperSidecarStt::new(models_dir.clone(), None));
     let tts = Arc::new(PiperSidecarTts::new(models_dir, None));
+    let tts_for_warmup = Arc::clone(&tts);
     let tts_cancel = Arc::new(Mutex::new(CancellationToken::new()));
+    let turn_cancel = Arc::new(Mutex::new(CancellationToken::new()));
+    let last_voice_timing = Arc::new(Mutex::new(None));
     let control_border_active = Arc::new(AtomicBool::new(false));
     let highlight_active = Arc::new(AtomicBool::new(false));
 
@@ -107,6 +113,8 @@ pub fn run() {
         stt,
         tts,
         tts_cancel: Arc::clone(&tts_cancel),
+        turn_cancel: Arc::clone(&turn_cancel),
+        last_voice_timing,
         control_border_active: Arc::clone(&control_border_active),
         highlight_active: Arc::clone(&highlight_active),
         turn_running: Arc::new(AtomicBool::new(false)),
@@ -137,6 +145,7 @@ pub fn run() {
             commands::stop_agent,
             commands::download_voice_pack,
             commands::get_voice_pack_status,
+            commands::get_latency_summary,
             commands::set_dock_size,
         ])
         .setup(move |app| {
@@ -161,11 +170,14 @@ pub fn run() {
                     Some(initial_hotkey);
             }
 
+            tts_for_warmup.warmup(&initial_voice_id);
+
             start_escape_hook(
                 handle,
                 Arc::clone(&abort_monitor),
                 Arc::clone(&orchestrator),
                 Arc::clone(&tts_cancel),
+                Arc::clone(&turn_cancel),
                 Arc::clone(&control_border_active),
                 Arc::clone(&highlight_active),
             );
@@ -241,6 +253,7 @@ fn start_escape_hook(
     abort_monitor: Arc<AbortMonitor>,
     orchestrator: Arc<AgentOrchestrator>,
     tts_cancel: Arc<Mutex<CancellationToken>>,
+    turn_cancel: Arc<Mutex<CancellationToken>>,
     control_border_active: Arc<AtomicBool>,
     highlight_active: Arc<AtomicBool>,
 ) {
@@ -264,6 +277,7 @@ fn start_escape_hook(
                 &app,
                 &orchestrator,
                 &tts_cancel,
+                &turn_cancel,
                 &control_border_active,
                 &highlight_active,
             );

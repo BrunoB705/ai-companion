@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::input::{AbortMonitor, InputController, InputError};
 use crate::provider::{
-    ChatMessage, ContentPart, LlmProvider, MessageContent, TurnRequest,
+    ChatMessage, ContentPart, LlmProvider, MessageContent, ProviderError, StreamEvent, TurnRequest,
 };
 use crate::safety::{SafetyDecision, SafetyGuard};
 use crate::storage::{CompanionMode, Language, MouseSpeed};
@@ -19,6 +20,7 @@ use crate::vision::{
     render_set_of_mark, CapturedScreen, MonitorGeometry, Rect, ScreenCapture, UiAutomationReader,
     UiElement, UiSnapshot,
 };
+use crate::voice::{SentenceChunker, TurnLatencyTracker};
 
 pub use prompts::{format_ui_elements_context, system_prompt};
 pub use tools::{parse_input_action, resolve_allowed_app, tools_for_mode, AllowedAppTarget};
@@ -39,6 +41,7 @@ pub enum AgentState {
     AwaitingConfirmation,
     Acting,
     Verifying,
+    Speaking,
     Aborted,
 }
 
@@ -46,6 +49,7 @@ pub enum AgentState {
 #[serde(rename_all = "camelCase")]
 pub enum AgentEvent {
     StateChanged(AgentState),
+    AssistantTextDelta(String),
     AssistantMessage {
         text: String,
         speech: Option<String>,
@@ -76,6 +80,13 @@ pub struct AgentOrchestrator {
     session_id: Mutex<String>,
     history: Mutex<Vec<ChatMessage>>,
     pending_confirmation: Mutex<Option<oneshot::Sender<bool>>>,
+}
+
+#[derive(Default)]
+pub struct TurnOptions {
+    pub cancel: CancellationToken,
+    pub speech_tx: Option<mpsc::Sender<String>>,
+    pub metrics: Option<Arc<TurnLatencyTracker>>,
 }
 
 struct PreparedObservation {
@@ -141,9 +152,37 @@ impl AgentOrchestrator {
         speed: MouseSpeed,
         emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
     ) {
+        self.run_turn_with_options(
+            user_text,
+            mode,
+            lang,
+            model_id,
+            speed,
+            emit,
+            TurnOptions::default(),
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn_with_options(
+        &self,
+        user_text: String,
+        mode: CompanionMode,
+        lang: Language,
+        model_id: String,
+        speed: MouseSpeed,
+        emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
+        opts: TurnOptions,
+    ) {
         self.abort.reset();
-        if self.abort.is_aborted() {
-            emit_abort(&emit);
+        if self.abort.is_aborted() || opts.cancel.is_cancelled() {
+            if let Some(ref m) = opts.metrics {
+                m.mark_cancelled();
+            }
+            if self.abort.is_aborted() {
+                emit_abort(&emit);
+            }
             return;
         }
 
@@ -155,8 +194,14 @@ impl AgentOrchestrator {
         let mut turn_messages = lock_unpoisoned(&self.history).clone();
 
         emit(AgentEvent::StateChanged(AgentState::Capturing));
+        let capture_start = std::time::Instant::now();
         let mut observation = match self.capture_and_prepare().await {
-            Ok(obs) => obs,
+            Ok(obs) => {
+                if let Some(ref m) = opts.metrics {
+                    m.record_context(capture_start.elapsed().as_millis() as u64, false);
+                }
+                obs
+            }
             Err(err_msg) => {
                 emit(AgentEvent::Error(capture_error_message(lang, &err_msg)));
                 emit(AgentEvent::ControlBorder(false));
@@ -180,10 +225,16 @@ impl AgentOrchestrator {
         let mut llm_iterations_in_batch: usize = 0;
         let mut consecutive_failures: usize = 0;
         let mut border_active = false;
+        let mut spoke_via_stream = false;
 
         loop {
-            if self.abort.is_aborted() {
-                emit_abort(&emit);
+            if self.abort.is_aborted() || opts.cancel.is_cancelled() {
+                if let Some(ref m) = opts.metrics {
+                    m.mark_cancelled();
+                }
+                if self.abort.is_aborted() {
+                    emit_abort(&emit);
+                }
                 return;
             }
 
@@ -193,7 +244,11 @@ impl AgentOrchestrator {
                 let notice = repeated_failures_message(lang);
                 emit(AgentEvent::AssistantMessage {
                     text: notice.clone(),
-                    speech: Some(notice.clone()),
+                    speech: if spoke_via_stream {
+                        None
+                    } else {
+                        Some(notice.clone())
+                    },
                 });
                 emit(AgentEvent::ControlBorder(false));
                 emit(AgentEvent::StateChanged(AgentState::Idle));
@@ -213,7 +268,68 @@ impl AgentOrchestrator {
             };
 
             let llm_start = std::time::Instant::now();
-            let response = match provider.complete_turn(request).await {
+            if let Some(ref m) = opts.metrics {
+                m.mark_llm_start();
+            }
+
+            let (ev_tx, mut ev_rx) = mpsc::channel::<StreamEvent>(64);
+            let cancel_for_stream = opts.cancel.clone();
+            let cancel_for_consumer = opts.cancel.clone();
+            let emit_for_consumer = Arc::clone(&emit);
+            let speech_tx_for_consumer = opts.speech_tx.clone();
+            let metrics_for_consumer = opts.metrics.clone();
+
+            let stream_fut = provider.stream_turn(request, cancel_for_stream, ev_tx);
+            let consumer_fut = async move {
+                let mut chunker = SentenceChunker::new();
+                let mut iter_spoke = false;
+                while let Some(ev) = ev_rx.recv().await {
+                    match ev {
+                        StreamEvent::TextDelta(delta) => {
+                            if let Some(ref m) = metrics_for_consumer {
+                                m.record_llm_first_token();
+                            }
+                            emit_for_consumer(AgentEvent::AssistantTextDelta(delta.clone()));
+                            if let Some(ref stx) = speech_tx_for_consumer {
+                                if !cancel_for_consumer.is_cancelled() {
+                                    for sentence in chunker.push(&delta) {
+                                        if let Some(ref m) = metrics_for_consumer {
+                                            m.record_first_sentence();
+                                        }
+                                        if stx.send(sentence).await.is_ok() {
+                                            iter_spoke = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        StreamEvent::ToolCallStarted { .. } | StreamEvent::Completed(_) => {}
+                    }
+                }
+                if !cancel_for_consumer.is_cancelled() {
+                    if let Some(tail) = chunker.finish() {
+                        if let Some(ref stx) = speech_tx_for_consumer {
+                            if let Some(ref m) = metrics_for_consumer {
+                                m.record_first_sentence();
+                            }
+                            if stx.send(tail).await.is_ok() {
+                                iter_spoke = true;
+                            }
+                        }
+                    }
+                }
+                iter_spoke
+            };
+
+            let (stream_res, iter_spoke) = tokio::join!(stream_fut, consumer_fut);
+            if iter_spoke {
+                spoke_via_stream = true;
+            }
+            if let Some(ref m) = opts.metrics {
+                m.record_llm_done();
+            }
+
+            let response = match stream_res {
                 Ok(resp) => {
                     eprintln!(
                         "[perf] llm={}ms model={} iter={} tools={}",
@@ -224,6 +340,15 @@ impl AgentOrchestrator {
                     );
                     resp
                 }
+                Err(ProviderError::Cancelled) => {
+                    if let Some(ref m) = opts.metrics {
+                        m.mark_cancelled();
+                    }
+                    if self.abort.is_aborted() {
+                        emit_abort(&emit);
+                    }
+                    return;
+                }
                 Err(err) => {
                     emit(AgentEvent::Error(err.user_message(lang)));
                     emit(AgentEvent::ControlBorder(false));
@@ -232,8 +357,13 @@ impl AgentOrchestrator {
                 }
             };
 
-            if self.abort.is_aborted() {
-                emit_abort(&emit);
+            if self.abort.is_aborted() || opts.cancel.is_cancelled() {
+                if let Some(ref m) = opts.metrics {
+                    m.mark_cancelled();
+                }
+                if self.abort.is_aborted() {
+                    emit_abort(&emit);
+                }
                 return;
             }
 
@@ -292,7 +422,7 @@ impl AgentOrchestrator {
                         });
                         emit(AgentEvent::AssistantMessage {
                             text: message.clone(),
-                            speech,
+                            speech: if spoke_via_stream { None } else { speech },
                         });
                         if border_active {
                             emit(AgentEvent::ControlBorder(false));
@@ -309,7 +439,7 @@ impl AgentOrchestrator {
                         let speech = extract_string_arg(&call.arguments, "speech");
                         emit(AgentEvent::AssistantMessage {
                             text: message.clone(),
-                            speech,
+                            speech: if spoke_via_stream { None } else { speech },
                         });
                         emit(AgentEvent::ControlBorder(false));
                         emit(AgentEvent::StateChanged(AgentState::Idle));
@@ -324,7 +454,7 @@ impl AgentOrchestrator {
                         let speech = extract_string_arg(&call.arguments, "speech");
                         emit(AgentEvent::AssistantMessage {
                             text: message.clone(),
-                            speech,
+                            speech: if spoke_via_stream { None } else { speech },
                         });
                         emit(AgentEvent::ClearOverlay);
                         emit(AgentEvent::ControlBorder(false));
@@ -391,7 +521,7 @@ impl AgentOrchestrator {
                                 let speech = extract_string_arg(&call.arguments, "speech");
                                 emit(AgentEvent::AssistantMessage {
                                     text: msg.clone(),
-                                    speech,
+                                    speech: if spoke_via_stream { None } else { speech },
                                 });
                                 emit(AgentEvent::ClearOverlay);
                                 emit(AgentEvent::ControlBorder(false));
@@ -567,7 +697,11 @@ impl AgentOrchestrator {
                                 {
                                     emit(AgentEvent::AssistantMessage {
                                         text: done_msg.clone(),
-                                        speech: extract_string_arg(&call.arguments, "speech"),
+                                        speech: if spoke_via_stream {
+                                            None
+                                        } else {
+                                            extract_string_arg(&call.arguments, "speech")
+                                        },
                                     });
                                     emit(AgentEvent::ClearOverlay);
                                     emit(AgentEvent::ControlBorder(false));
@@ -2151,5 +2285,90 @@ mod tests {
             e,
             AgentEvent::AssistantMessage { text, .. } if text == "Listo, ya abrí la carpeta."
         )));
+    }
+
+    #[tokio::test]
+    async fn run_turn_with_options_streams_deltas_chunks_speech_and_honors_cancel() {
+        let llm = Arc::new(MockLlm::with_default(TurnResponse {
+            text: Some("Hola usuario. Todo está listo.".into()),
+            tool_calls: vec![],
+        }));
+        let screen = Arc::new(MockScreen::new());
+        let uia = Arc::new(MockUia::new(UiSnapshot {
+            window_title: "Escritorio".into(),
+            is_elevated: false,
+            elements: vec![],
+            focused_is_password: false,
+        }));
+        let input = Arc::new(MockInput::new());
+        let abort = Arc::new(AbortMonitor::new());
+        let orch = AgentOrchestrator::new(llm, screen, uia, input, abort, 999);
+
+        let (speech_tx, mut speech_rx) = mpsc::channel(8);
+        let metrics = TurnLatencyTracker::new("ptt", "deepseek-v4.1-flash", std::time::Instant::now());
+        let (events, emit) = event_collector();
+
+        orch.run_turn_with_options(
+            "Hola".into(),
+            CompanionMode::Guide,
+            Language::Es,
+            "deepseek-v4.1-flash".into(),
+            MouseSpeed::Normal,
+            emit,
+            TurnOptions {
+                cancel: CancellationToken::new(),
+                speech_tx: Some(speech_tx),
+                metrics: Some(Arc::clone(&metrics)),
+            },
+        )
+        .await;
+
+        let mut sentences = Vec::new();
+        while let Ok(s) = speech_rx.try_recv() {
+            sentences.push(s);
+        }
+        assert_eq!(sentences, vec!["Hola usuario.", "Todo está listo."]);
+
+        let captured = events.lock().unwrap().clone();
+        assert!(captured
+            .iter()
+            .any(|e| matches!(e, AgentEvent::AssistantTextDelta(d) if d.contains("Hola usuario."))));
+        assert!(captured.iter().any(|e| matches!(
+            e,
+            AgentEvent::AssistantMessage { text, speech: None } if text == "Hola usuario. Todo está listo."
+        )));
+        let snap = metrics.snapshot();
+        assert!(snap.context_ms.is_some());
+        assert!(snap.llm_ttft_ms.is_some());
+        assert!(snap.first_sentence_ms.is_some());
+        assert!(snap.llm_total_ms.is_some());
+        assert!(!snap.cancelled);
+
+        // Pre-cancelled turn should exit silently without emitting AgentEvent::Error.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let cancel_metrics =
+            TurnLatencyTracker::new("ptt", "deepseek-v4.1-flash", std::time::Instant::now());
+        let (cancel_events, cancel_emit) = event_collector();
+        orch.run_turn_with_options(
+            "Hola".into(),
+            CompanionMode::Guide,
+            Language::Es,
+            "deepseek-v4.1-flash".into(),
+            MouseSpeed::Normal,
+            cancel_emit,
+            TurnOptions {
+                cancel: cancelled,
+                speech_tx: None,
+                metrics: Some(Arc::clone(&cancel_metrics)),
+            },
+        )
+        .await;
+        assert!(cancel_metrics.snapshot().cancelled);
+        assert!(!cancel_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Error(_))));
     }
 }

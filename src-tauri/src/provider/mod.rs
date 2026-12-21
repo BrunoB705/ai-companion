@@ -3,6 +3,8 @@ pub mod opencode_go;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::storage::Language;
 
@@ -87,8 +89,21 @@ pub struct TurnResponse {
     pub tool_calls: Vec<ToolCall>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamEvent {
+    TextDelta(String),
+    ToolCallStarted {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    Completed(TurnResponse),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProviderError {
+    #[error("cancelled")]
+    Cancelled,
     #[error("invalid api key")]
     InvalidApiKey,
     #[error("subscription required")]
@@ -104,6 +119,7 @@ pub enum ProviderError {
 impl ProviderError {
     pub fn user_message(&self, lang: Language) -> String {
         match (self, lang) {
+            (Self::Cancelled, _) => String::new(),
             (Self::InvalidApiKey, Language::Es) => {
                 "Tu clave de API no parece válida. Revísala en la configuración e inténtalo de nuevo."
                     .into()
@@ -159,6 +175,25 @@ pub trait LlmProvider: Send + Sync {
     async fn list_vision_models(&self) -> Result<Vec<VisionModelInfo>, ProviderError>;
     async fn get_usage(&self) -> Result<UsageSnapshot, ProviderError>;
     async fn complete_turn(&self, req: TurnRequest) -> Result<TurnResponse, ProviderError>;
+    async fn stream_turn(
+        &self,
+        req: TurnRequest,
+        cancel: CancellationToken,
+        tx: mpsc::Sender<StreamEvent>,
+    ) -> Result<TurnResponse, ProviderError> {
+        let resp = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            res = self.complete_turn(req) => res?,
+        };
+        if let Some(ref text) = resp.text {
+            if !text.is_empty() {
+                let _ = tx.send(StreamEvent::TextDelta(text.clone())).await;
+            }
+        }
+        let _ = tx.send(StreamEvent::Completed(resp.clone())).await;
+        Ok(resp)
+    }
     fn set_reasoning_mode(&self, _mode: crate::storage::ReasoningMode) {}
 }
 

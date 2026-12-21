@@ -176,4 +176,40 @@ describe("Dock", () => {
       expect(invokeMock).toHaveBeenCalledWith("respond_confirmation", { approved: false });
     });
   });
+
+  it("renders incremental text deltas and shows Detener button during speaking state", async () => {
+    render(
+      <Dock
+        settings={baseSettings}
+        usage={sampleUsage}
+        onModeChange={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(eventListeners.has("agent:text_delta")).toBe(true);
+      expect(eventListeners.has("agent:state")).toBe(true);
+    });
+
+    act(() => {
+      eventListeners.get("agent:text_delta")?.({ payload: "Hola " });
+      eventListeners.get("agent:text_delta")?.({ payload: "mundo." });
+      eventListeners.get("agent:state")?.({ payload: "speaking" });
+    });
+
+    expect(await screen.findByText("Hola mundo.")).toBeInTheDocument();
+    expect(screen.getByText("Hablando...")).toBeInTheDocument();
+    const stopBtn = screen.getByRole("button", { name: /Detener/i });
+    expect(stopBtn.className).toMatch(/bg-red-/);
+
+    act(() => {
+      eventListeners.get("agent:message")?.({
+        payload: { text: "Hola mundo completo.", speech: null },
+      });
+      eventListeners.get("agent:state")?.({ payload: "idle" });
+    });
+
+    expect(await screen.findByText("Hola mundo completo.")).toBeInTheDocument();
+  });
 });
