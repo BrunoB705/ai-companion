@@ -89,13 +89,26 @@ fn resample_to_16k_mono(samples: &[f32], channels: usize, input_sample_rate: u32
     let out_len = ((frame_count as f64) / ratio).round().max(1.0) as usize;
     let mut out = Vec::with_capacity(out_len);
 
-    for i in 0..out_len {
-        let src_pos = i as f64 * ratio;
-        let idx = src_pos.floor() as usize;
-        let frac = (src_pos - idx as f64) as f32;
-        let s0 = mono[idx.min(mono.len() - 1)];
-        let s1 = mono[(idx + 1).min(mono.len() - 1)];
-        out.push(to_i16(s0 + (s1 - s0) * frac));
+    if ratio > 1.0 {
+        // Windowed box average when downsampling (e.g. 48 kHz -> 16 kHz)
+        // prevents high-frequency consonants from aliasing into the speech band.
+        for i in 0..out_len {
+            let start = ((i as f64) * ratio).floor() as usize;
+            let end = (((i + 1) as f64) * ratio).ceil() as usize;
+            let start = start.min(mono.len() - 1);
+            let end = end.clamp(start + 1, mono.len());
+            let sum: f32 = mono[start..end].iter().copied().sum();
+            out.push(to_i16(sum / (end - start) as f32));
+        }
+    } else {
+        for i in 0..out_len {
+            let src_pos = i as f64 * ratio;
+            let idx = src_pos.floor() as usize;
+            let frac = (src_pos - idx as f64) as f32;
+            let s0 = mono[idx.min(mono.len() - 1)];
+            let s1 = mono[(idx + 1).min(mono.len() - 1)];
+            out.push(to_i16(s0 + (s1 - s0) * frac));
+        }
     }
 
     out
@@ -336,5 +349,20 @@ mod tests {
         let silence = vec![0.002_f32, -0.002, 0.0, 0.001];
         let flat = resample_to_16k_mono(&silence, 1, 16_000);
         assert!(flat[0].abs() < 200, "expected silence to stay quiet, got {}", flat[0]);
+    }
+
+    #[test]
+    fn downsample_48k_to_16k_averages_window_to_prevent_aliasing() {
+        // High-frequency Nyquist-like alternation at 48 kHz should average near zero at 16 kHz.
+        let mut high_freq = Vec::with_capacity(480);
+        for i in 0..480 {
+            high_freq.push(if i % 3 == 0 { 0.8_f32 } else { -0.4_f32 });
+        }
+        let down = resample_to_16k_mono(&high_freq, 1, 48_000);
+        assert_eq!(down.len(), 160);
+        assert!(
+            down.iter().all(|s| s.abs() < 50),
+            "expected windowed downsampling to attenuate aliasing"
+        );
     }
 }

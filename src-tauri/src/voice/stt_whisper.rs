@@ -18,20 +18,23 @@ use super::{configure_background_process, find_sidecar_binary, SttEngine, VoiceE
 
 const WHISPER_EXE_NAME: &str = "whisper-cli.exe";
 const WHISPER_SERVER_EXE_NAME: &str = "whisper-server.exe";
+const WHISPER_TURBO_FILENAME: &str = "ggml-large-v3-turbo-q5_0.bin";
 const WHISPER_SMALL_FILENAME: &str = "ggml-small.bin";
-const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
+const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 
-const WHISPER_PROMPT_ES: &str = "Abre Google Chrome, Microsoft Edge, Mozilla Firefox, Explorador de archivos, Configuración, Excel, Word, PowerPoint, Outlook, WhatsApp, Spotify, YouTube, Gmail, Bloc de notas, Calculadora.";
-const WHISPER_PROMPT_EN: &str = "Open Google Chrome, Microsoft Edge, Mozilla Firefox, File Explorer, Settings, Excel, Word, PowerPoint, Outlook, WhatsApp, Spotify, YouTube, Gmail, Notepad, Calculator.";
+const WHISPER_PROMPT_ES: &str = "Abrime Google Chrome, Microsoft Edge, Firefox, Explorador de archivos, Configuración, Excel, Word, PowerPoint, Outlook, WhatsApp, Spotify, YouTube, Gmail, Bloc de notas, Calculadora. Señalame dónde está el botón.";
+const WHISPER_PROMPT_EN: &str = "Open Google Chrome, Microsoft Edge, Firefox, File Explorer, Settings, Excel, Word, PowerPoint, Outlook, WhatsApp, Spotify, YouTube, Gmail, Notepad, Calculator. Show me where the button is.";
 
 fn resolve_whisper_model(models_dir: &std::path::Path) -> Option<PathBuf> {
-    let small = models_dir.join(WHISPER_SMALL_FILENAME);
-    if small.is_file() {
-        return Some(small);
-    }
-    let base = models_dir.join(WHISPER_BASE_SPEC.filename);
-    if base.is_file() {
-        return Some(base);
+    for filename in [
+        WHISPER_TURBO_FILENAME,
+        WHISPER_SMALL_FILENAME,
+        WHISPER_BASE_SPEC.filename,
+    ] {
+        let path = models_dir.join(filename);
+        if path.is_file() {
+            return Some(path);
+        }
     }
     None
 }
@@ -334,6 +337,12 @@ mod tests {
         assert_eq!(
             resolve_whisper_model(dir.path()).unwrap().file_name().unwrap(),
             "ggml-small.bin"
+        );
+
+        fs::write(dir.path().join("ggml-large-v3-turbo-q5_0.bin"), b"turbo").unwrap();
+        assert_eq!(
+            resolve_whisper_model(dir.path()).unwrap().file_name().unwrap(),
+            "ggml-large-v3-turbo-q5_0.bin"
         );
     }
 }
