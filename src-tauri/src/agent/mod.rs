@@ -29,6 +29,10 @@ pub const MAX_AUTONOMOUS_STEPS: usize = 15;
 pub const MAX_CONSECUTIVE_FAILURES: usize = 4;
 const CONFIRMATION_POLL_MS: u64 = 25;
 const MAX_HISTORY_MESSAGES: usize = 40;
+#[cfg(not(test))]
+const APP_LAUNCH_SETTLE_MS: u64 = 1200;
+#[cfg(test)]
+const APP_LAUNCH_SETTLE_MS: u64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,6 +83,7 @@ pub struct AgentOrchestrator {
     exclude_pid: u32,
     context_watcher: Option<Arc<ScreenContextWatcher>>,
     password_check: Arc<dyn Fn(u32) -> bool + Send + Sync>,
+    app_launcher: Arc<dyn Fn(AllowedAppTarget) -> Result<(), String> + Send + Sync>,
     session_id: Mutex<String>,
     history: Mutex<Vec<ChatMessage>>,
     pending_confirmation: Mutex<Option<oneshot::Sender<bool>>>,
@@ -109,6 +114,7 @@ impl AgentOrchestrator {
             exclude_pid,
             context_watcher: None,
             password_check: Arc::new(crate::vision::uia::is_focused_element_password),
+            app_launcher: Arc::new(launch_allowed_app),
             session_id: Mutex::new(Uuid::new_v4().to_string()),
             history: Mutex::new(Vec::new()),
             pending_confirmation: Mutex::new(None),
@@ -126,6 +132,15 @@ impl AgentOrchestrator {
         check: Arc<dyn Fn(u32) -> bool + Send + Sync>,
     ) -> Self {
         self.password_check = check;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_app_launcher(
+        mut self,
+        launcher: Arc<dyn Fn(AllowedAppTarget) -> Result<(), String> + Send + Sync>,
+    ) -> Self {
+        self.app_launcher = launcher;
         self
     }
 
@@ -538,7 +553,8 @@ impl AgentOrchestrator {
                             emit_abort(&emit);
                             return;
                         }
-                        let launch_res = tokio::task::spawn_blocking(move || launch_allowed_app(target))
+                        let launcher = Arc::clone(&self.app_launcher);
+                        let launch_res = tokio::task::spawn_blocking(move || launcher(target))
                             .await
                             .unwrap_or_else(|e| Err(e.to_string()));
                         match launch_res {
@@ -546,19 +562,45 @@ impl AgentOrchestrator {
                                 if let Some(ref w) = self.context_watcher {
                                     w.invalidate();
                                 }
-                                let msg = extract_string_arg(&call.arguments, "done_message")
-                                    .or_else(|| response.text.clone())
-                                    .unwrap_or_else(|| default_app_opened_message(lang, &raw_app));
-                                let speech = extract_string_arg(&call.arguments, "speech");
-                                emit(AgentEvent::AssistantMessage {
-                                    text: msg.clone(),
-                                    speech: if spoke_via_stream { None } else { speech },
-                                });
-                                emit(AgentEvent::ClearOverlay);
-                                emit(AgentEvent::ControlBorder(false));
-                                emit(AgentEvent::StateChanged(AgentState::Idle));
-                                self.record_text_turn(&user_text, &msg);
-                                return;
+                                if let Some(done_msg) =
+                                    extract_string_arg(&call.arguments, "done_message")
+                                        .filter(|s| !s.trim().is_empty())
+                                {
+                                    let speech = extract_string_arg(&call.arguments, "speech");
+                                    emit(AgentEvent::AssistantMessage {
+                                        text: done_msg.clone(),
+                                        speech: if spoke_via_stream { None } else { speech },
+                                    });
+                                    emit(AgentEvent::ClearOverlay);
+                                    emit(AgentEvent::ControlBorder(false));
+                                    emit(AgentEvent::StateChanged(AgentState::Idle));
+                                    self.record_text_turn(&user_text, &done_msg);
+                                    return;
+                                }
+
+                                // Si el pedido tiene más pasos (ej. abrir Chrome y buscar en YouTube),
+                                // esperar brevemente a que la ventana aparezca y continuar observando.
+                                autonomous_steps_in_batch += 1;
+                                consecutive_failures = 0;
+                                took_action = true;
+                                tool_results.push(tool_result_msg(
+                                    &call.id,
+                                    json!({ "ok": true, "app": raw_app }),
+                                ));
+
+                                tokio::select! {
+                                    biased;
+                                    _ = opts.cancel.cancelled() => {
+                                        if let Some(ref m) = opts.metrics {
+                                            m.mark_cancelled();
+                                        }
+                                        if self.abort.is_aborted() {
+                                            emit_abort(&emit);
+                                        }
+                                        return;
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_millis(APP_LAUNCH_SETTLE_MS)) => {}
+                                }
                             }
                             Err(err) => {
                                 consecutive_failures += 1;
@@ -962,13 +1004,6 @@ fn launch_allowed_app(target: AllowedAppTarget) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
-}
-
-fn default_app_opened_message(lang: Language, app: &str) -> String {
-    match lang {
-        Language::Es => format!("Listo, abriendo {app}."),
-        Language::En => format!("Done, opening {app}."),
-    }
 }
 
 fn emit_abort(emit: &Arc<dyn Fn(AgentEvent) + Send + Sync>) {
@@ -2489,6 +2524,63 @@ mod tests {
         assert!(events.lock().unwrap().iter().any(|e| matches!(
             e,
             AgentEvent::AssistantMessage { text, .. } if text.contains("contraseña")
+        )));
+    }
+
+    #[tokio::test]
+    async fn open_app_continues_multi_step_when_done_message_is_omitted() {
+        let launched = Arc::new(Mutex::new(Vec::<AllowedAppTarget>::new()));
+        let launched_ref = Arc::clone(&launched);
+        let llm = Arc::new(MockLlm::with_responses(vec![
+            TurnResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    id: "tc_open".into(),
+                    name: "open_app".into(),
+                    arguments: json!({ "app": "chrome" }),
+                }],
+            },
+            TurnResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    id: "tc_finish".into(),
+                    name: "finish".into(),
+                    arguments: json!({ "message": "Listo, busqué el video en YouTube." }),
+                }],
+            },
+        ]));
+        let screen = Arc::new(MockScreen::new());
+        let uia = Arc::new(MockUia::new(UiSnapshot {
+            window_title: "Chrome".into(),
+            is_elevated: false,
+            elements: vec![],
+            focused_is_password: false,
+        }));
+        let input = Arc::new(MockInput::new());
+        let abort = Arc::new(AbortMonitor::new());
+        let orch = AgentOrchestrator::new(llm.clone(), screen.clone(), uia, input, abort, 999)
+            .with_app_launcher(Arc::new(move |target| {
+                launched_ref.lock().unwrap().push(target);
+                Ok(())
+            }));
+
+        let (events, emit) = event_collector();
+        orch.run_turn(
+            "Abrime Chrome y busca un video en YouTube".into(),
+            CompanionMode::Auto,
+            Language::Es,
+            "deepseek-v4.1-flash".into(),
+            MouseSpeed::Normal,
+            emit,
+        )
+        .await;
+
+        assert_eq!(launched.lock().unwrap().len(), 1);
+        assert_eq!(llm.requests().len(), 2, "must continue to second LLM turn");
+        assert_eq!(screen.count(), 2, "must recapture screen after launching app");
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            AgentEvent::AssistantMessage { text, .. } if text.contains("YouTube")
         )));
     }
 }

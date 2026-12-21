@@ -225,7 +225,9 @@ fn open_app_tool() -> ToolDefinition {
         description: "Quickly launch a common Windows app by name in one step (chrome, edge, \
                       firefox, notepad, calculator, explorer, settings, paint, word, excel, \
                       powerpoint, outlook, spotify, whatsapp, vscode). Use this instead of \
-                      hunting for taskbar or desktop icons when the user just wants to open an app."
+                      hunting for taskbar or desktop icons. Only set done_message if launching \
+                      the app completes the user's ENTIRE request; omit done_message when more \
+                      steps are needed (e.g. open Chrome and then search on YouTube)."
             .into(),
         parameters: json!({
             "type": "object",
@@ -236,7 +238,7 @@ fn open_app_tool() -> ToolDefinition {
                 },
                 "done_message": {
                     "type": "string",
-                    "description": "Friendly reply shown immediately once the app launches"
+                    "description": "Optional friendly reply ONLY if launching the app completes the ENTIRE request; omit if more steps remain"
                 },
                 "speech": {
                     "type": "string",

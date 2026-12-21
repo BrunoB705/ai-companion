@@ -31,7 +31,10 @@ pub fn system_prompt(mode: CompanionMode, lang: Language) -> String {
              Avanza con pasos breves y claros; explica con sencillez lo que vas a hacer o ya hiciste.\n\
              Si el usuario pide abrir una app común (Google Chrome, Edge, Firefox, Bloc de notas, \
              Calculadora, Explorador, Configuración, Word, Excel, PowerPoint, Outlook, Spotify, \
-             WhatsApp, Paint o VS Code), usa `open_app` directamente para hacerlo en un solo paso.\n\
+             WhatsApp, Paint o VS Code), usa `open_app` directamente para hacerlo en un solo paso. \
+             Solo incluye `done_message` en `open_app` si abrir la app completa TODO el pedido; si \
+             hay pasos siguientes (ej. buscar algo dentro de la app), omite `done_message` para \
+             seguir operando.\n\
              Si un clic ya completa por completo el pedido del usuario, incluye `done_message` para \
              responder al instante sin una verificación extra.\n\
              Usa preferentemente el `element_id` de la lista numerada de elementos visibles (incluye la ventana activa y la barra de tareas). Si no hay un `element_id`, usa `bbox_norm` con coordenadas normalizadas de 0.0 a 1.0 relativas a la imagen (nunca píxeles arbitrarios).\n\
@@ -47,7 +50,10 @@ pub fn system_prompt(mode: CompanionMode, lang: Language) -> String {
              Take short, clear steps; briefly explain what you are doing or just did.\n\
              If the user asks to open a common app (Google Chrome, Edge, Firefox, Notepad, \
              Calculator, Explorer, Settings, Word, Excel, PowerPoint, Outlook, Spotify, \
-             WhatsApp, Paint, or VS Code), call `open_app` directly to do it in one step.\n\
+             WhatsApp, Paint, or VS Code), call `open_app` directly to do it in one step. \
+             Only set `done_message` on `open_app` if opening the app finishes the ENTIRE request; \
+             if more steps follow (e.g. searching inside the app), omit `done_message` so you \
+             keep going.\n\
              If a single click completes the user's entire request, include `done_message` to \
              finish immediately without an extra verification round-trip.\n\
              Prefer `element_id` from the numbered list of visible UI elements (includes the active window and taskbar). If no `element_id` matches, use `bbox_norm` with normalized 0.0 to 1.0 coordinates relative to the screenshot (never arbitrary pixel values).\n\
