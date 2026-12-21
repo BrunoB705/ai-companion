@@ -1,0 +1,164 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+export type Language = "es" | "en";
+export type CompanionMode = "guide" | "auto";
+export type MouseSpeed = "slow" | "normal" | "fast";
+
+export interface AppSettings {
+  language: Language;
+  mode: CompanionMode;
+  modelId: string | null;
+  mouseSpeed: MouseSpeed;
+  hotkey: string;
+  voiceId: string;
+  onboardingComplete: boolean;
+}
+
+export interface VisionModelInfo {
+  id: string;
+  name: string;
+  zdr: boolean;
+  monthlyGoUsd: number | null;
+}
+
+export interface UsageMeter {
+  status: string;
+  percent: number;
+  resetsAt: string;
+}
+
+export interface UsageSnapshot {
+  rolling: UsageMeter;
+  weekly: UsageMeter;
+  monthly: UsageMeter;
+}
+
+export interface ValidateKeyResult {
+  models: VisionModelInfo[];
+  selectedModel: string;
+  usage: UsageSnapshot;
+}
+
+export interface VoicePackStatus {
+  whisperReady: boolean;
+  piperEsReady: boolean;
+  piperEnReady: boolean;
+}
+
+export type AgentState =
+  | "idle"
+  | "listening"
+  | "capturing"
+  | "thinking"
+  | "guiding"
+  | "awaitingConfirmation"
+  | "acting"
+  | "verifying"
+  | "aborted";
+
+export interface AgentMessagePayload {
+  text: string;
+  speech?: string | null;
+}
+
+export interface ConfirmationRequestPayload {
+  id: string;
+  summary: string;
+  reason: string;
+}
+
+export interface VoiceDownloadProgressPayload {
+  assetId: string;
+  downloaded: number;
+  total: number;
+}
+
+export const DEFAULT_VOICE_ID: Record<Language, string> = {
+  es: "es_ES-davefx-medium",
+  en: "en_US-lessac-medium",
+};
+
+export function getSettings(): Promise<AppSettings> {
+  return invoke<AppSettings>("get_settings");
+}
+
+export function saveSettings(settings: AppSettings): Promise<void> {
+  return invoke<void>("save_settings", { settings });
+}
+
+export function validateAndSaveApiKey(apiKey: string): Promise<ValidateKeyResult> {
+  return invoke<ValidateKeyResult>("validate_and_save_api_key", { apiKey });
+}
+
+export function listModels(): Promise<VisionModelInfo[]> {
+  return invoke<VisionModelInfo[]>("list_models");
+}
+
+export function getUsage(): Promise<UsageSnapshot> {
+  return invoke<UsageSnapshot>("get_usage");
+}
+
+export function startVoiceInput(): Promise<void> {
+  return invoke<void>("start_voice_input");
+}
+
+export function stopVoiceInput(): Promise<string> {
+  return invoke<string>("stop_voice_input");
+}
+
+export function sendTextMessage(text: string): Promise<void> {
+  return invoke<void>("send_text_message", { text });
+}
+
+export function advanceGuideStep(): Promise<void> {
+  return invoke<void>("advance_guide_step");
+}
+
+export function respondConfirmation(approved: boolean): Promise<void> {
+  return invoke<void>("respond_confirmation", { approved });
+}
+
+export function stopAgent(): Promise<void> {
+  return invoke<void>("stop_agent");
+}
+
+export function downloadVoicePack(lang: Language): Promise<VoicePackStatus> {
+  return invoke<VoicePackStatus>("download_voice_pack", { lang });
+}
+
+export function getVoicePackStatus(): Promise<VoicePackStatus> {
+  return invoke<VoicePackStatus>("get_voice_pack_status");
+}
+
+export function onAgentState(cb: (state: AgentState) => void): Promise<UnlistenFn> {
+  return listen<AgentState>("agent:state", (event) => cb(event.payload));
+}
+
+export function onAgentMessage(
+  cb: (payload: AgentMessagePayload) => void,
+): Promise<UnlistenFn> {
+  return listen<AgentMessagePayload>("agent:message", (event) => cb(event.payload));
+}
+
+export function onAgentConfirmation(
+  cb: (payload: ConfirmationRequestPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<ConfirmationRequestPayload>("agent:confirmation", (event) => cb(event.payload));
+}
+
+export function onAgentError(cb: (message: string) => void): Promise<UnlistenFn> {
+  return listen<string>("agent:error", (event) => cb(event.payload));
+}
+
+export function onVoiceDownloadProgress(
+  cb: (payload: VoiceDownloadProgressPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<VoiceDownloadProgressPayload>("voice:download_progress", (event) =>
+    cb(event.payload),
+  );
+}
+
+export function onOpenSettings(cb: () => void): Promise<UnlistenFn> {
+  return listen<null>("ui:open_settings", () => cb());
+}
