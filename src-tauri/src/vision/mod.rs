@@ -1,8 +1,12 @@
 pub mod capture;
 pub mod som;
 pub mod uia;
+pub mod watcher;
 
 pub use som::render_set_of_mark;
+pub use watcher::{
+    compute_dhash_16x16, hamming_distance, PreparedObservation, ScreenContextWatcher,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

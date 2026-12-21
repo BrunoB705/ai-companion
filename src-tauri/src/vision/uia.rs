@@ -243,6 +243,38 @@ fn find_target_window(foreground: HWND, exclude_pid: u32) -> Option<(HWND, u32)>
     None
 }
 
+pub fn current_target_window_info(exclude_pid: u32) -> Option<(isize, String)> {
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    if fg_hwnd.0.is_null() {
+        return None;
+    }
+    let (hwnd, _) = find_target_window(fg_hwnd, exclude_pid)?;
+    Some((hwnd.0 as isize, read_window_title(hwnd)))
+}
+
+/// Consulta UIA puntual para verificar en tiempo real si el elemento enfocado
+/// es un campo de contraseña (usado antes de `TypeText` cuando la observación viene de caché).
+pub fn is_focused_element_password(exclude_pid: u32) -> bool {
+    let Ok(_com) = ComGuard::init_multithreaded() else {
+        return false;
+    };
+    let Ok(automation) =
+        (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+    else {
+        return false;
+    };
+    let Ok(focused) = (unsafe { automation.GetFocusedElement() }) else {
+        return false;
+    };
+    let focused_pid = unsafe { focused.CurrentProcessId() }.unwrap_or(0);
+    if focused_pid == exclude_pid as i32 {
+        return false;
+    }
+    unsafe { focused.CurrentIsPassword() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false)
+}
+
 impl UiAutomationReader for WindowsUiaReader {
     fn read_foreground_window(
         &self,

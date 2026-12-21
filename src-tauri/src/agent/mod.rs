@@ -10,15 +10,15 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::input::{AbortMonitor, InputController, InputError};
+use crate::input::{AbortMonitor, InputAction, InputController, InputError};
 use crate::provider::{
     ChatMessage, ContentPart, LlmProvider, MessageContent, ProviderError, StreamEvent, TurnRequest,
 };
 use crate::safety::{SafetyDecision, SafetyGuard};
 use crate::storage::{CompanionMode, Language, MouseSpeed};
 use crate::vision::{
-    render_set_of_mark, CapturedScreen, MonitorGeometry, Rect, ScreenCapture, UiAutomationReader,
-    UiElement, UiSnapshot,
+    render_set_of_mark, MonitorGeometry, PreparedObservation, Rect, ScreenCapture,
+    ScreenContextWatcher, UiAutomationReader, UiElement,
 };
 use crate::voice::{SentenceChunker, TurnLatencyTracker};
 
@@ -77,6 +77,8 @@ pub struct AgentOrchestrator {
     input: Arc<dyn InputController>,
     abort: Arc<AbortMonitor>,
     exclude_pid: u32,
+    context_watcher: Option<Arc<ScreenContextWatcher>>,
+    password_check: Arc<dyn Fn(u32) -> bool + Send + Sync>,
     session_id: Mutex<String>,
     history: Mutex<Vec<ChatMessage>>,
     pending_confirmation: Mutex<Option<oneshot::Sender<bool>>>,
@@ -87,13 +89,6 @@ pub struct TurnOptions {
     pub cancel: CancellationToken,
     pub speech_tx: Option<mpsc::Sender<String>>,
     pub metrics: Option<Arc<TurnLatencyTracker>>,
-}
-
-struct PreparedObservation {
-    screen: CapturedScreen,
-    snapshot: UiSnapshot,
-    image_base64: String,
-    ui_context: String,
 }
 
 impl AgentOrchestrator {
@@ -112,10 +107,26 @@ impl AgentOrchestrator {
             input,
             abort,
             exclude_pid,
+            context_watcher: None,
+            password_check: Arc::new(crate::vision::uia::is_focused_element_password),
             session_id: Mutex::new(Uuid::new_v4().to_string()),
             history: Mutex::new(Vec::new()),
             pending_confirmation: Mutex::new(None),
         }
+    }
+
+    pub fn with_context_watcher(mut self, watcher: Arc<ScreenContextWatcher>) -> Self {
+        self.context_watcher = Some(watcher);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_password_check(
+        mut self,
+        check: Arc<dyn Fn(u32) -> bool + Send + Sync>,
+    ) -> Self {
+        self.password_check = check;
+        self
     }
 
     pub fn set_provider(&self, provider: Arc<dyn LlmProvider>) {
@@ -193,20 +204,37 @@ impl AgentOrchestrator {
 
         let mut turn_messages = lock_unpoisoned(&self.history).clone();
 
-        emit(AgentEvent::StateChanged(AgentState::Capturing));
         let capture_start = std::time::Instant::now();
-        let mut observation = match self.capture_and_prepare().await {
-            Ok(obs) => {
-                if let Some(ref m) = opts.metrics {
-                    m.record_context(capture_start.elapsed().as_millis() as u64, false);
-                }
-                obs
+        let cached_obs = self
+            .context_watcher
+            .as_ref()
+            .and_then(|w| w.get_fresh(Duration::from_millis(2500)));
+
+        let mut observation = if let Some(obs) = cached_obs {
+            if let Some(ref m) = opts.metrics {
+                m.record_context(capture_start.elapsed().as_millis() as u64, true);
             }
-            Err(err_msg) => {
-                emit(AgentEvent::Error(capture_error_message(lang, &err_msg)));
-                emit(AgentEvent::ControlBorder(false));
-                emit(AgentEvent::StateChanged(AgentState::Idle));
-                return;
+            obs
+        } else {
+            emit(AgentEvent::StateChanged(AgentState::Capturing));
+            match self.capture_and_prepare().await {
+                Ok(obs) => {
+                    if let Some(ref m) = opts.metrics {
+                        m.record_context(capture_start.elapsed().as_millis() as u64, false);
+                    }
+                    if let Some(ref w) = self.context_watcher {
+                        if let Some((hwnd, title)) = w.current_window_info() {
+                            w.update_cache(obs.clone(), hwnd, title);
+                        }
+                    }
+                    obs
+                }
+                Err(err_msg) => {
+                    emit(AgentEvent::Error(capture_error_message(lang, &err_msg)));
+                    emit(AgentEvent::ControlBorder(false));
+                    emit(AgentEvent::StateChanged(AgentState::Idle));
+                    return;
+                }
             }
         };
 
@@ -515,6 +543,9 @@ impl AgentOrchestrator {
                             .unwrap_or_else(|e| Err(e.to_string()));
                         match launch_res {
                             Ok(()) => {
+                                if let Some(ref w) = self.context_watcher {
+                                    w.invalidate();
+                                }
                                 let msg = extract_string_arg(&call.arguments, "done_message")
                                     .or_else(|| response.text.clone())
                                     .unwrap_or_else(|| default_app_opened_message(lang, &raw_app));
@@ -608,7 +639,18 @@ impl AgentOrchestrator {
                             llm_iterations_in_batch = 0;
                         }
 
-                        let focused_is_password = observation.snapshot.focused_is_password;
+                        let mut focused_is_password = observation.snapshot.focused_is_password;
+                        if observation.from_cache
+                            && matches!(action, InputAction::TypeText { .. })
+                        {
+                            // Invariante de seguridad: re-validar en tiempo real antes de escribir.
+                            let exclude_pid = self.exclude_pid;
+                            let check = Arc::clone(&self.password_check);
+                            let live_pw = tokio::task::spawn_blocking(move || check(exclude_pid))
+                                .await
+                                .unwrap_or(false);
+                            focused_is_password = focused_is_password || live_pw;
+                        }
 
                         match SafetyGuard::evaluate(
                             &action,
@@ -762,6 +804,9 @@ impl AgentOrchestrator {
             turn_messages.extend(tool_results);
 
             if took_action {
+                if let Some(ref w) = self.context_watcher {
+                    w.invalidate();
+                }
                 if self.abort.is_aborted() {
                     emit_abort(&emit);
                     return;
@@ -834,6 +879,7 @@ impl AgentOrchestrator {
                 snapshot,
                 image_base64,
                 ui_context,
+                from_cache: false,
             })
         })
         .await
@@ -2370,5 +2416,79 @@ mod tests {
             .unwrap()
             .iter()
             .any(|e| matches!(e, AgentEvent::Error(_))));
+    }
+
+    #[tokio::test]
+    async fn cached_observation_skips_initial_capture_but_revalidates_password_live() {
+        let llm = Arc::new(MockLlm::with_responses(vec![TurnResponse {
+            text: None,
+            tool_calls: vec![ToolCall {
+                id: "tc_1".into(),
+                name: "type_text".into(),
+                arguments: json!({ "text": "mi-clave" }),
+            }],
+        }]));
+        let screen = Arc::new(MockScreen::new());
+        let uia = Arc::new(MockUia::new(UiSnapshot {
+            window_title: "Login".into(),
+            is_elevated: false,
+            elements: vec![],
+            focused_is_password: false,
+        }));
+        let watcher = Arc::new(ScreenContextWatcher::with_window_info_fn(
+            screen.clone(),
+            uia.clone(),
+            999,
+            Arc::new(|_| Some((42, "Login".into()))),
+        ));
+        let cached = PreparedObservation {
+            screen: screen.capture_active_monitor().unwrap(),
+            snapshot: UiSnapshot {
+                window_title: "Login".into(),
+                is_elevated: false,
+                elements: vec![],
+                focused_is_password: false,
+            },
+            image_base64: "AAAA".into(),
+            ui_context: "Window: \"Login\"".into(),
+            from_cache: false,
+        };
+        watcher.update_cache(cached, 42, "Login".into());
+        let captures_before_turn = screen.count();
+
+        let input = Arc::new(MockInput::new());
+        let abort = Arc::new(AbortMonitor::new());
+        let orch = AgentOrchestrator::new(llm, screen.clone(), uia, input.clone(), abort, 999)
+            .with_context_watcher(watcher)
+            .with_password_check(Arc::new(|_| true));
+
+        let metrics =
+            TurnLatencyTracker::new("hands_free", "deepseek-v4.1-flash", std::time::Instant::now());
+        let (events, emit) = event_collector();
+        orch.run_turn_with_options(
+            "Escribe mi clave".into(),
+            CompanionMode::Auto,
+            Language::Es,
+            "deepseek-v4.1-flash".into(),
+            MouseSpeed::Normal,
+            emit,
+            TurnOptions {
+                cancel: CancellationToken::new(),
+                speech_tx: None,
+                metrics: Some(Arc::clone(&metrics)),
+            },
+        )
+        .await;
+
+        assert_eq!(screen.count(), captures_before_turn, "must hit cache without recapturing");
+        assert!(metrics.snapshot().cache_hit, "metrics must record cache_hit = true");
+        assert!(
+            input.executed().is_empty(),
+            "live password check must block TypeText even when cached snapshot was safe"
+        );
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            AgentEvent::AssistantMessage { text, .. } if text.contains("contraseña")
+        )));
     }
 }

@@ -33,6 +33,7 @@ use crate::provider::LlmProvider;
 use crate::storage::{KeyringSecretStore, Language, SecretStore, SettingsStore};
 use crate::vision::capture::ActiveMonitorCapture;
 use crate::vision::uia::WindowsUiaReader;
+use crate::vision::ScreenContextWatcher;
 use crate::voice::{
     AudioRecorder, HandsFreeController, PiperSidecarTts, TtsEngine, VoiceModelManager,
     WhisperSidecarStt,
@@ -80,14 +81,27 @@ pub fn run() {
         .unwrap_or_else(|| Arc::new(UnconfiguredProvider));
 
     let abort_monitor = Arc::new(AbortMonitor::new());
-    let orchestrator = Arc::new(AgentOrchestrator::new(
-        orchestrator_provider,
-        Arc::new(ActiveMonitorCapture),
-        Arc::new(WindowsUiaReader),
-        Arc::new(Win32InputController),
-        Arc::clone(&abort_monitor),
-        std::process::id(),
+    let screen_capture = Arc::new(ActiveMonitorCapture);
+    let uia_reader = Arc::new(WindowsUiaReader);
+    let exclude_pid = std::process::id();
+    let context_watcher = Arc::new(ScreenContextWatcher::new(
+        Arc::clone(&screen_capture) as _,
+        Arc::clone(&uia_reader) as _,
+        exclude_pid,
     ));
+    let context_watcher_for_setup = Arc::clone(&context_watcher);
+
+    let orchestrator = Arc::new(
+        AgentOrchestrator::new(
+            orchestrator_provider,
+            screen_capture,
+            uia_reader,
+            Arc::new(Win32InputController),
+            Arc::clone(&abort_monitor),
+            exclude_pid,
+        )
+        .with_context_watcher(context_watcher),
+    );
 
     let models_dir = VoiceModelManager::default_dir();
     let voice_models = Arc::new(VoiceModelManager::new(models_dir.clone()));
@@ -178,6 +192,7 @@ pub fn run() {
             }
 
             tts_for_warmup.warmup(&initial_voice_id);
+            context_watcher_for_setup.start();
 
             start_escape_hook(
                 handle,
