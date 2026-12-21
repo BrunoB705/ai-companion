@@ -185,6 +185,7 @@ export function SettingsModal({
       const result = await validateAndSaveApiKey(trimmed);
       setModels(result.models);
       setModelId(result.selectedModel);
+      onSettingsSaved({ ...settingsRef.current, modelId: result.selectedModel });
       setUsage(result.usage);
       onUsageUpdated(result.usage);
       setNewApiKey("");
@@ -466,8 +467,15 @@ export function SettingsModal({
           <h3 className="text-sm font-bold text-stone-900">
             {dict.settings.apiKeyTitle}
           </h3>
+          <label
+            htmlFor="settings-api-key"
+            className="block text-xs font-semibold text-stone-700"
+          >
+            {dict.onboarding.apiKeyLabel}
+          </label>
           <div className="flex gap-2">
             <input
+              id="settings-api-key"
               type="password"
               value={newApiKey}
               onChange={(e) => setNewApiKey(e.target.value)}
