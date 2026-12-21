@@ -174,9 +174,10 @@ export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProp
     }
 
     setBusyVoice(true);
+    setRecording(false);
+    setAgentState("thinking");
     try {
       const transcript = await stopVoiceInput();
-      setRecording(false);
       const trimmed = transcript.trim();
       if (trimmed) {
         setLastUserText(trimmed);
@@ -185,7 +186,6 @@ export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProp
         setAgentState("idle");
       }
     } catch (err) {
-      setRecording(false);
       setAgentState("idle");
       setErrorMessage(toFriendlyError(err, settings.language));
     } finally {

@@ -26,10 +26,12 @@ const WHISPER_PROMPT_ES: &str = "Abrime Google Chrome, Microsoft Edge, Firefox, 
 const WHISPER_PROMPT_EN: &str = "Open Google Chrome, Microsoft Edge, Firefox, File Explorer, Settings, Excel, Word, PowerPoint, Outlook, WhatsApp, Spotify, YouTube, Gmail, Notepad, Calculator. Show me where the button is.";
 
 fn resolve_whisper_model(models_dir: &std::path::Path) -> Option<PathBuf> {
+    // Prefer `small` for fast CPU responsiveness (~1-2s warm), then `base`,
+    // falling back to `large-v3-turbo-q5_0` only if smaller models are absent.
     for filename in [
-        WHISPER_TURBO_FILENAME,
         WHISPER_SMALL_FILENAME,
         WHISPER_BASE_SPEC.filename,
+        WHISPER_TURBO_FILENAME,
     ] {
         let path = models_dir.join(filename);
         if path.is_file() {
@@ -236,7 +238,7 @@ impl SttEngine for WhisperSidecarStt {
             Language::En => ("en", WHISPER_PROMPT_EN),
         };
         let threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 8))
+            .map(|n| (n.get() / 2).clamp(2, 6))
             .unwrap_or(4);
 
         // Fast path: keep whisper-server.exe warm in memory to avoid reloading 487 MB on every turn.
@@ -327,6 +329,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(resolve_whisper_model(dir.path()).is_none());
 
+        fs::write(dir.path().join("ggml-large-v3-turbo-q5_0.bin"), b"turbo").unwrap();
+        assert_eq!(
+            resolve_whisper_model(dir.path()).unwrap().file_name().unwrap(),
+            "ggml-large-v3-turbo-q5_0.bin"
+        );
+
         fs::write(dir.path().join("ggml-base.bin"), b"base").unwrap();
         assert_eq!(
             resolve_whisper_model(dir.path()).unwrap().file_name().unwrap(),
@@ -337,12 +345,6 @@ mod tests {
         assert_eq!(
             resolve_whisper_model(dir.path()).unwrap().file_name().unwrap(),
             "ggml-small.bin"
-        );
-
-        fs::write(dir.path().join("ggml-large-v3-turbo-q5_0.bin"), b"turbo").unwrap();
-        assert_eq!(
-            resolve_whisper_model(dir.path()).unwrap().file_name().unwrap(),
-            "ggml-large-v3-turbo-q5_0.bin"
         );
     }
 }
