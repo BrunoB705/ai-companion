@@ -7,8 +7,8 @@ use xcap::Monitor;
 
 use crate::vision::{CapturedScreen, MonitorGeometry, ScreenCapture, VisionError};
 
-const MAX_CAPTURE_WIDTH: u32 = 1440;
-const JPEG_QUALITY: u8 = 80;
+const MAX_CAPTURE_WIDTH: u32 = 1280;
+const JPEG_QUALITY: u8 = 72;
 
 pub struct ActiveMonitorCapture;
 

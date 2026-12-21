@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,6 +24,7 @@ pub struct OpenCodeGoProvider {
     client: Client,
     api_key: String,
     base_url: String,
+    reasoning_efforts: Arc<Mutex<HashMap<String, Vec<String>>>>,
 }
 
 impl fmt::Debug for OpenCodeGoProvider {
@@ -50,6 +53,29 @@ impl OpenCodeGoProvider {
             client,
             api_key,
             base_url: base_url.into().trim_end_matches('/').to_string(),
+            reasoning_efforts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn preferred_reasoning_effort(&self, model_id: &str) -> Option<&'static str> {
+        if let Ok(cache) = self.reasoning_efforts.lock() {
+            if let Some(efforts) = cache.get(model_id) {
+                return pick_fast_effort(efforts);
+            }
+        }
+
+        // Verified OpenCode Go models that accept `reasoning_effort: "low"` even before
+        // `/v1/models` is fetched during the current session.
+        match model_id {
+            "deepseek-v4.1-flash"
+            | "deepseek-v4.1-flash-fast"
+            | "kimi-k3.1-pro"
+            | "kimi-k3.1-pro-fast"
+            | "glm-5.3-flash"
+            | "gpt-6-luna"
+            | "claude-haiku-5-5" => Some("low"),
+            "hy4-flash" => Some("none"),
+            _ => None,
         }
     }
 
@@ -102,6 +128,7 @@ impl LlmProvider for OpenCodeGoProvider {
             .await
             .map_err(|err| ProviderError::Unexpected(err.to_string()))?;
 
+        let mut effort_cache = HashMap::new();
         let models = payload
             .data
             .into_iter()
@@ -117,6 +144,16 @@ impl LlmProvider for OpenCodeGoProvider {
                     .as_ref()
                     .and_then(|g| g.monthly_usage.as_ref())
                     .and_then(|m| m.go);
+                if let Some(efforts) = entry
+                    .capabilities
+                    .as_ref()
+                    .and_then(|c| c.reasoning.as_ref())
+                    .filter(|r| r.supported.unwrap_or(false))
+                    .map(|r| r.effort.clone())
+                    .filter(|e| !e.is_empty())
+                {
+                    effort_cache.insert(entry.id.clone(), efforts);
+                }
 
                 VisionModelInfo {
                     id: entry.id,
@@ -126,6 +163,10 @@ impl LlmProvider for OpenCodeGoProvider {
                 }
             })
             .collect();
+
+        if let Ok(mut guard) = self.reasoning_efforts.lock() {
+            *guard = effort_cache;
+        }
 
         Ok(models)
     }
@@ -170,12 +211,14 @@ impl LlmProvider for OpenCodeGoProvider {
             )
         };
 
+        let reasoning_effort = self.preferred_reasoning_effort(&req.model_id);
         let body = ChatCompletionRequest {
             model: req.model_id,
             messages,
             tools,
             tool_choice,
             max_tokens: req.max_tokens,
+            reasoning_effort,
         };
 
         let response = self
@@ -355,10 +398,30 @@ struct ModelModalities {
     input: Vec<String>,
 }
 
+fn pick_fast_effort(efforts: &[String]) -> Option<&'static str> {
+    if efforts.iter().any(|e| e == "low") {
+        Some("low")
+    } else if efforts.iter().any(|e| e == "none") {
+        Some("none")
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ModelCapabilities {
     #[serde(default)]
     tools: Option<ToolCapability>,
+    #[serde(default)]
+    reasoning: Option<ReasoningCapability>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReasoningCapability {
+    #[serde(default)]
+    supported: Option<bool>,
+    #[serde(default)]
+    effort: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -396,6 +459,8 @@ struct ChatCompletionRequest {
     tool_choice: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -859,5 +924,46 @@ mod tests {
 
         assert_eq!(response.text.as_deref(), Some("Listo."));
         assert!(response.tool_calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sends_low_reasoning_effort_for_supported_models() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/openai/v1/chat/completions"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "model": "deepseek-v4.1-flash",
+                "reasoning_effort": "low"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "Rápido." }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = OpenCodeGoProvider::with_base_url("test-key".into(), server.uri());
+        let response = provider
+            .complete_turn(TurnRequest {
+                model_id: "deepseek-v4.1-flash".into(),
+                session_id: Uuid::new_v4().to_string(),
+                system_prompt: "Helper".into(),
+                messages: vec![ChatMessage {
+                    role: "user".into(),
+                    content: Some(MessageContent::Text("Hola".into())),
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                }],
+                tools: vec![],
+                max_tokens: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(response.text.as_deref(), Some("Rápido."));
+        assert_eq!(provider.preferred_reasoning_effort("hy4-flash"), Some("none"));
+        assert_eq!(provider.preferred_reasoning_effort("unknown-model"), None);
     }
 }
