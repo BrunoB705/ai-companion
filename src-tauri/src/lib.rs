@@ -4,6 +4,7 @@ pub mod provider;
 pub mod safety;
 pub mod storage;
 pub mod vision;
+pub mod voice;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {

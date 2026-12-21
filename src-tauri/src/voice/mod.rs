@@ -1,0 +1,130 @@
+pub mod models;
+pub mod recorder;
+pub mod stt_whisper;
+pub mod tts_piper;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+use crate::storage::Language;
+
+pub use models::{
+    VoiceAssetSpec, VoiceModelManager, PIPER_EN_US_CONFIG, PIPER_EN_US_MODEL, PIPER_ES_ES_CONFIG,
+    PIPER_ES_ES_MODEL, WHISPER_BASE_SPEC,
+};
+pub use recorder::{encode_wav_16k_mono, AudioRecorder};
+pub use stt_whisper::WhisperSidecarStt;
+pub use tts_piper::PiperSidecarTts;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoicePackStatus {
+    pub whisper_ready: bool,
+    pub piper_es_ready: bool,
+    pub piper_en_ready: bool,
+}
+
+#[derive(Debug, Error)]
+pub enum VoiceError {
+    #[error("error de descarga: {0}")]
+    Download(String),
+    #[error("verificación SHA-256 fallida: esperado {expected}, obtenido {actual}")]
+    ChecksumMismatch { expected: String, actual: String },
+    #[error("error de E/S: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("error de audio: {0}")]
+    Audio(String),
+    #[error("binario de voz no encontrado: {0}")]
+    SidecarMissing(String),
+    #[error("error al ejecutar proceso de voz: {0}")]
+    Process(String),
+}
+
+#[async_trait]
+pub trait SttEngine: Send + Sync {
+    async fn transcribe(&self, wav_bytes: Vec<u8>, lang: Language) -> Result<String, VoiceError>;
+}
+
+#[async_trait]
+pub trait TtsEngine: Send + Sync {
+    async fn speak(
+        &self,
+        text: &str,
+        voice_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<(), VoiceError>;
+}
+
+/// Busca un ejecutable sidecar en:
+/// 1. `explicit` (si se indicó)
+/// 2. directorio del ejecutable actual
+/// 3. `<exe_dir>/resources/`
+/// 4. `<exe_dir>/binaries/`
+/// 5. `<cwd>/src-tauri/binaries/` y `<cwd>/binaries/` (entorno de desarrollo)
+/// 6. `%LOCALAPPDATA%/ai-companion/bin/`
+pub(crate) fn find_sidecar_binary(
+    exe_name: &str,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, VoiceError> {
+    let mut candidates = Vec::new();
+
+    if let Some(path) = explicit {
+        candidates.push(path.to_path_buf());
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidates.push(exe_dir.join(exe_name));
+            candidates.push(exe_dir.join("resources").join(exe_name));
+            candidates.push(exe_dir.join("binaries").join(exe_name));
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("src-tauri").join("binaries").join(exe_name));
+        candidates.push(cwd.join("binaries").join(exe_name));
+    }
+
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(local_app_data)
+                .join("ai-companion")
+                .join("bin")
+                .join(exe_name),
+        );
+    }
+
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    Err(VoiceError::SidecarMissing(exe_name.to_string()))
+}
+
+pub(crate) fn is_safe_single_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains('\0')
+}
+
+pub(crate) fn configure_background_process(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
