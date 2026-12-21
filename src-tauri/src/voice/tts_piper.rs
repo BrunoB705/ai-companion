@@ -121,16 +121,27 @@ fn run_piper_playback(
 
     let mut guard = ChildGuard(Some(child));
 
-    if let Err(err) = stdin.write_all(text.as_bytes()) {
-        guard.kill_and_wait();
-        return Err(VoiceError::Process(err.to_string()));
-    }
-    drop(stdin);
+    let (_stream, stream_handle) = match OutputStream::try_default() {
+        Ok(pair) => pair,
+        Err(e) => {
+            drop(stdin);
+            drop(stdout);
+            guard.kill_and_wait();
+            return Err(VoiceError::Audio(e.to_string()));
+        }
+    };
+    let sink = match Sink::try_new(&stream_handle) {
+        Ok(s) => s,
+        Err(e) => {
+            drop(stdin);
+            drop(stdout);
+            guard.kill_and_wait();
+            return Err(VoiceError::Audio(e.to_string()));
+        }
+    };
 
-    let (_stream, stream_handle) =
-        OutputStream::try_default().map_err(|e| VoiceError::Audio(e.to_string()))?;
-    let sink = Sink::try_new(&stream_handle).map_err(|e| VoiceError::Audio(e.to_string()))?;
-
+    // Iniciar primero el lector de stdout y luego el escritor de stdin en hilos separados
+    // para drenar ambos pipes de forma concurrente y evitar deadlocks con textos largos.
     let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Vec<i16>, std::io::Error>>();
     let reader_handle = thread::spawn(move || {
         let mut buf = [0_u8; READ_CHUNK_BYTES];
@@ -169,10 +180,17 @@ fn run_piper_playback(
         }
     });
 
+    let writer_handle = thread::spawn(move || {
+        let res = stdin.write_all(text.as_bytes());
+        drop(stdin);
+        res
+    });
+
     loop {
         if cancel.is_cancelled() {
             sink.stop();
             guard.kill_and_wait();
+            let _ = writer_handle.join();
             let _ = reader_handle.join();
             return Ok(());
         }
@@ -185,6 +203,7 @@ fn run_piper_playback(
             Ok(Err(err)) => {
                 sink.stop();
                 guard.kill_and_wait();
+                let _ = writer_handle.join();
                 let _ = reader_handle.join();
                 return Err(VoiceError::Process(err.to_string()));
             }
@@ -194,6 +213,9 @@ fn run_piper_playback(
     }
 
     let _ = reader_handle.join();
+    let write_res = writer_handle
+        .join()
+        .map_err(|_| VoiceError::Process("hilo de escritura de piper falló".into()))?;
     let status = guard
         .wait()
         .map_err(|e| VoiceError::Process(e.to_string()))?;
@@ -210,6 +232,10 @@ fn run_piper_playback(
         return Err(VoiceError::Process(format!(
             "piper terminó con estado {status}"
         )));
+    }
+
+    if let Err(err) = write_res {
+        return Err(VoiceError::Process(err.to_string()));
     }
 
     Ok(())

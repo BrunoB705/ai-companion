@@ -109,11 +109,18 @@ pub(crate) fn find_sidecar_binary(
 }
 
 pub(crate) fn is_safe_single_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
-        && !name.contains('\0')
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains('\0')
+    {
+        return false;
+    }
+
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
 }
 
 pub(crate) fn configure_background_process(cmd: &mut Command) {
@@ -126,5 +133,37 @@ pub(crate) fn configure_background_process(cmd: &mut Command) {
     #[cfg(not(windows))]
     {
         let _ = cmd;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_safe_single_name_rejects_traversal_and_drive_prefixes() {
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "C:evil",
+            "../x",
+            "a/b",
+            "a\\b",
+            "stream:ads",
+            "bad\0name",
+        ] {
+            assert!(
+                !is_safe_single_name(invalid),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+
+        for valid in ["es_ES-davefx-medium", "model..v2", "ggml-base.bin"] {
+            assert!(
+                is_safe_single_name(valid),
+                "expected {valid:?} to be accepted"
+            );
+        }
     }
 }
