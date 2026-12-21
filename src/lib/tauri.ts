@@ -4,12 +4,14 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export type Language = "es" | "en";
 export type CompanionMode = "guide" | "auto";
 export type MouseSpeed = "slow" | "normal" | "fast";
+export type ReasoningMode = "auto" | "none" | "low" | "high";
 
 export interface AppSettings {
   language: Language;
   mode: CompanionMode;
   modelId: string | null;
   mouseSpeed: MouseSpeed;
+  reasoningMode?: ReasoningMode;
   hotkey: string;
   voiceId: string;
   onboardingComplete: boolean;

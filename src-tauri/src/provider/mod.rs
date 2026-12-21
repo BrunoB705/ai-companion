@@ -159,6 +159,7 @@ pub trait LlmProvider: Send + Sync {
     async fn list_vision_models(&self) -> Result<Vec<VisionModelInfo>, ProviderError>;
     async fn get_usage(&self) -> Result<UsageSnapshot, ProviderError>;
     async fn complete_turn(&self, req: TurnRequest) -> Result<TurnResponse, ProviderError>;
+    fn set_reasoning_mode(&self, _mode: crate::storage::ReasoningMode) {}
 }
 
 pub fn pick_default_model(models: &[VisionModelInfo]) -> Option<String> {

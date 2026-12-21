@@ -58,13 +58,18 @@ pub fn run() {
         }
     };
 
+    let initial_reasoning_mode = initial_settings.reasoning_mode;
     let secret_store: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::new());
     let initial_provider: Option<Arc<dyn LlmProvider>> = secret_store
         .get_api_key()
         .ok()
         .flatten()
         .filter(|key| !key.trim().is_empty())
-        .map(|key| Arc::new(OpenCodeGoProvider::new(key)) as Arc<dyn LlmProvider>);
+        .map(|key| {
+            let p = OpenCodeGoProvider::new(key);
+            p.set_reasoning_mode(initial_reasoning_mode);
+            Arc::new(p) as Arc<dyn LlmProvider>
+        });
 
     let orchestrator_provider: Arc<dyn LlmProvider> = initial_provider
         .clone()

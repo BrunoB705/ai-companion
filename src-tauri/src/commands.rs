@@ -262,6 +262,9 @@ pub fn save_settings(
     if let Some((_, new_shortcut)) = swapped_shortcut {
         *lock_unpoisoned(&state.registered_hotkey) = Some(new_shortcut);
     }
+    if let Some(provider) = read_unpoisoned(&state.provider).as_ref() {
+        provider.set_reasoning_mode(settings.reasoning_mode);
+    }
     *lock_unpoisoned(&state.settings) = settings;
     Ok(())
 }
@@ -277,7 +280,9 @@ pub async fn validate_and_save_api_key(
         return Err(empty_api_key_message(lang));
     }
 
+    let current_reasoning_mode = lock_unpoisoned(&state.settings).reasoning_mode;
     let candidate = Arc::new(OpenCodeGoProvider::new(trimmed.clone()));
+    candidate.set_reasoning_mode(current_reasoning_mode);
     let usage = candidate
         .get_usage()
         .await

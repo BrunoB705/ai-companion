@@ -12,6 +12,7 @@ import {
   type AppSettings,
   type Language,
   type MouseSpeed,
+  type ReasoningMode,
   type UsageSnapshot,
   type VisionModelInfo,
   type VoicePackStatus,
@@ -35,6 +36,9 @@ export function SettingsModal({
   const [language, setLanguage] = useState<Language>(settings.language);
   const [modelId, setModelId] = useState<string>(settings.modelId ?? "");
   const [mouseSpeed, setMouseSpeed] = useState<MouseSpeed>(settings.mouseSpeed);
+  const [reasoningMode, setReasoningMode] = useState<ReasoningMode>(
+    settings.reasoningMode ?? "auto",
+  );
   const [hotkey, setHotkey] = useState<string>(settings.hotkey);
 
   const [models, setModels] = useState<VisionModelInfo[]>([]);
@@ -72,6 +76,7 @@ export function SettingsModal({
     setLanguage(current.language);
     setModelId(current.modelId ?? "");
     setMouseSpeed(current.mouseSpeed);
+    setReasoningMode(current.reasoningMode ?? "auto");
     setHotkey(current.hotkey);
     setErrorMessage(null);
     setSavedNotice(null);
@@ -153,6 +158,7 @@ export function SettingsModal({
       language,
       modelId: modelId || null,
       mouseSpeed,
+      reasoningMode,
       hotkey: hotkey.trim() || "Ctrl+Shift+Space",
       voiceId:
         language !== settings.language
@@ -295,6 +301,29 @@ export function SettingsModal({
               ))}
             </select>
             <p className="text-xs text-stone-600">{dict.settings.modelHint}</p>
+          </div>
+
+          {/* Reasoning / thinking level */}
+          <div className="space-y-1.5">
+            <label
+              htmlFor="settings-reasoning"
+              className="block text-sm font-semibold text-stone-800"
+            >
+              {dict.settings.reasoningLabel}
+            </label>
+            <select
+              id="settings-reasoning"
+              value={reasoningMode}
+              onChange={(e) => setReasoningMode(e.target.value as ReasoningMode)}
+              className="min-h-10 w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+            >
+              {(["auto", "none", "low", "high"] as const).map((mode) => (
+                <option key={mode} value={mode}>
+                  {dict.settings.reasoningModes[mode]}
+                </option>
+              ))}
+            </select>
+            <p className="text-xs text-stone-600">{dict.settings.reasoningHint}</p>
           </div>
 
           {/* Mouse speed */}

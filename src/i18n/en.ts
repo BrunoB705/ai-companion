@@ -111,6 +111,15 @@ export const en: TranslationDict = {
     modelLoading: "Loading models...",
     modelEmpty: "No models available yet.",
     modelHint: "The selected model reads your screen to guide you clearly.",
+    reasoningLabel: "Thinking level",
+    reasoningModes: {
+      auto: "Auto (fast)",
+      none: "None",
+      low: "Low",
+      high: "High (more accurate)",
+    },
+    reasoningHint:
+      "If the selected model doesn't support \"None\", \"Low\" is used automatically for fast replies.",
     mouseSpeedLabel: "Mouse speed",
     mouseSpeeds: {
       slow: "Slow",

@@ -97,6 +97,14 @@ export interface TranslationDict {
     modelLoading: string;
     modelEmpty: string;
     modelHint: string;
+    reasoningLabel: string;
+    reasoningModes: {
+      auto: string;
+      none: string;
+      low: string;
+      high: string;
+    };
+    reasoningHint: string;
     mouseSpeedLabel: string;
     mouseSpeeds: {
       slow: string;
@@ -240,6 +248,15 @@ export const es: TranslationDict = {
     modelLoading: "Cargando modelos...",
     modelEmpty: "No hay modelos disponibles todavía.",
     modelHint: "El modelo elegido analiza la pantalla para guiarte mejor.",
+    reasoningLabel: "Nivel de pensamiento",
+    reasoningModes: {
+      auto: "Automático (rápido)",
+      none: "Ninguno",
+      low: "Bajo",
+      high: "Alto (más preciso)",
+    },
+    reasoningHint:
+      "Si el modelo elegido no admite «Ninguno», se usará «Bajo» automáticamente para responder rápido.",
     mouseSpeedLabel: "Velocidad del ratón",
     mouseSpeeds: {
       slow: "Lenta",

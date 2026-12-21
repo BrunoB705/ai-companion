@@ -13,6 +13,7 @@ use crate::provider::{
     ChatMessage, ContentPart, LlmProvider, MessageContent, ProviderError, ToolCall, ToolDefinition,
     TurnRequest, TurnResponse, UsageSnapshot, VisionModelInfo,
 };
+use crate::storage::ReasoningMode;
 
 pub const DEFAULT_BASE_URL: &str = "https://opencode.ai/inference/go";
 pub const APP_USER_AGENT: &str = "ai-companion-win/0.1.0";
@@ -25,6 +26,7 @@ pub struct OpenCodeGoProvider {
     api_key: String,
     base_url: String,
     reasoning_efforts: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    reasoning_mode: Arc<Mutex<ReasoningMode>>,
 }
 
 impl fmt::Debug for OpenCodeGoProvider {
@@ -54,29 +56,37 @@ impl OpenCodeGoProvider {
             api_key,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             reasoning_efforts: Arc::new(Mutex::new(HashMap::new())),
+            reasoning_mode: Arc::new(Mutex::new(ReasoningMode::Auto)),
         }
     }
 
     fn preferred_reasoning_effort(&self, model_id: &str) -> Option<&'static str> {
+        let mode = self
+            .reasoning_mode
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(ReasoningMode::Auto);
+
         if let Ok(cache) = self.reasoning_efforts.lock() {
             if let Some(efforts) = cache.get(model_id) {
-                return pick_fast_effort(efforts);
+                return pick_effort_for_mode(efforts, mode);
             }
         }
 
-        // Verified OpenCode Go models that accept `reasoning_effort: "low"` even before
-        // `/v1/models` is fetched during the current session.
-        match model_id {
+        // Known effort lists from OpenCode Go's catalog before `/v1/models` is fetched.
+        let fallback: &[&str] = match model_id {
             "deepseek-v4.1-flash"
             | "deepseek-v4.1-flash-fast"
             | "kimi-k3.1-pro"
             | "kimi-k3.1-pro-fast"
-            | "glm-5.3-flash"
-            | "gpt-6-luna"
-            | "claude-haiku-5-5" => Some("low"),
-            "hy4-flash" => Some("none"),
-            _ => None,
-        }
+            | "glm-5.3-flash" => &["low", "high", "max"],
+            "gpt-6-luna" => &["none", "low", "medium", "high", "xhigh", "max"],
+            "claude-haiku-5-5" => &["low", "medium", "high", "xhigh", "max"],
+            "hy4-flash" => &["none", "high"],
+            _ => return None,
+        };
+        let owned: Vec<String> = fallback.iter().map(|s| (*s).to_string()).collect();
+        pick_effort_for_mode(&owned, mode)
     }
 
     fn url(&self, path: &str) -> String {
@@ -265,6 +275,12 @@ impl LlmProvider for OpenCodeGoProvider {
             tool_calls,
         })
     }
+
+    fn set_reasoning_mode(&self, mode: ReasoningMode) {
+        if let Ok(mut guard) = self.reasoning_mode.lock() {
+            *guard = mode;
+        }
+    }
 }
 
 fn extract_retry_after(headers: &HeaderMap<HeaderValue>) -> Option<String> {
@@ -398,13 +414,43 @@ struct ModelModalities {
     input: Vec<String>,
 }
 
-fn pick_fast_effort(efforts: &[String]) -> Option<&'static str> {
-    if efforts.iter().any(|e| e == "low") {
-        Some("low")
-    } else if efforts.iter().any(|e| e == "none") {
-        Some("none")
-    } else {
-        None
+fn pick_effort_for_mode(efforts: &[String], mode: ReasoningMode) -> Option<&'static str> {
+    let has = |target: &str| efforts.iter().any(|e| e == target);
+    match mode {
+        ReasoningMode::Auto => {
+            if has("low") {
+                Some("low")
+            } else if has("none") {
+                Some("none")
+            } else {
+                None
+            }
+        }
+        ReasoningMode::None => {
+            if has("none") {
+                Some("none")
+            } else if has("low") {
+                Some("low")
+            } else {
+                None
+            }
+        }
+        ReasoningMode::Low => {
+            if has("low") {
+                Some("low")
+            } else if has("none") {
+                Some("none")
+            } else {
+                None
+            }
+        }
+        ReasoningMode::High => {
+            if has("high") {
+                Some("high")
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -965,5 +1011,11 @@ mod tests {
         assert_eq!(response.text.as_deref(), Some("Rápido."));
         assert_eq!(provider.preferred_reasoning_effort("hy4-flash"), Some("none"));
         assert_eq!(provider.preferred_reasoning_effort("unknown-model"), None);
+
+        provider.set_reasoning_mode(ReasoningMode::None);
+        assert_eq!(provider.preferred_reasoning_effort("gpt-6-luna"), Some("none"));
+        assert_eq!(provider.preferred_reasoning_effort("deepseek-v4.1-flash"), Some("low"));
+        provider.set_reasoning_mode(ReasoningMode::High);
+        assert_eq!(provider.preferred_reasoning_effort("hy4-flash"), Some("high"));
     }
 }

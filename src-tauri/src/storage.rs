@@ -30,6 +30,16 @@ pub enum MouseSpeed {
     Fast,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningMode {
+    #[default]
+    Auto,
+    None,
+    Low,
+    High,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -37,6 +47,7 @@ pub struct AppSettings {
     pub mode: CompanionMode,
     pub model_id: Option<String>,
     pub mouse_speed: MouseSpeed,
+    pub reasoning_mode: ReasoningMode,
     pub hotkey: String,
     pub voice_id: String,
     pub onboarding_complete: bool,
@@ -49,6 +60,7 @@ impl Default for AppSettings {
             mode: CompanionMode::Guide,
             model_id: None,
             mouse_speed: MouseSpeed::Normal,
+            reasoning_mode: ReasoningMode::Auto,
             hotkey: "Ctrl+Shift+Space".into(),
             voice_id: "es_ES-davefx-medium".into(),
             onboarding_complete: false,
@@ -185,6 +197,7 @@ mod tests {
         assert_eq!(defaults.mode, CompanionMode::Guide);
         assert_eq!(defaults.model_id, None);
         assert_eq!(defaults.mouse_speed, MouseSpeed::Normal);
+        assert_eq!(defaults.reasoning_mode, ReasoningMode::Auto);
         assert_eq!(defaults.hotkey, "Ctrl+Shift+Space");
         assert_eq!(defaults.voice_id, "es_ES-davefx-medium");
         assert!(!defaults.onboarding_complete);
@@ -194,6 +207,7 @@ mod tests {
             mode: CompanionMode::Auto,
             model_id: Some("kimi-k3.1-pro".into()),
             mouse_speed: MouseSpeed::Fast,
+            reasoning_mode: ReasoningMode::None,
             hotkey: "Ctrl+Alt+Space".into(),
             voice_id: "en_US-lessac-medium".into(),
             onboarding_complete: true,
