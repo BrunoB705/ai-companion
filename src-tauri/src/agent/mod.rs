@@ -207,13 +207,23 @@ impl AgentOrchestrator {
                 model_id: model_id.clone(),
                 session_id: session_id.clone(),
                 system_prompt: sys_prompt.clone(),
-                messages: turn_messages.clone(),
+                messages: strip_old_screenshots(&turn_messages),
                 tools: tools.clone(),
-                max_tokens: None,
+                max_tokens: Some(400),
             };
 
+            let llm_start = std::time::Instant::now();
             let response = match provider.complete_turn(request).await {
-                Ok(resp) => resp,
+                Ok(resp) => {
+                    eprintln!(
+                        "[perf] llm={}ms model={} iter={} tools={}",
+                        llm_start.elapsed().as_millis(),
+                        model_id,
+                        llm_iterations_in_batch,
+                        resp.tool_calls.len()
+                    );
+                    resp
+                }
                 Err(err) => {
                     emit(AgentEvent::Error(err.user_message(lang)));
                     emit(AgentEvent::ControlBorder(false));
@@ -586,23 +596,39 @@ impl AgentOrchestrator {
         let exclude_pid = self.exclude_pid;
 
         tokio::task::spawn_blocking(move || {
+            let t0 = std::time::Instant::now();
             let screen = screen_capture
                 .capture_active_monitor()
                 .map_err(|e| e.to_string())?;
+            let capture_ms = t0.elapsed().as_millis();
+
+            let t1 = std::time::Instant::now();
             let snapshot = uia_reader
                 .read_foreground_window(exclude_pid, &screen.monitor)
                 .map_err(|e| e.to_string())?;
+            let uia_ms = t1.elapsed().as_millis();
 
+            let t2 = std::time::Instant::now();
             let image_bytes = if !snapshot.elements.is_empty() {
                 render_set_of_mark(&screen.jpeg_bytes, &snapshot.elements, &screen.monitor)
                     .unwrap_or_else(|_| screen.jpeg_bytes.clone())
             } else {
                 screen.jpeg_bytes.clone()
             };
+            let som_ms = t2.elapsed().as_millis();
 
             let image_base64 = encode_base64(&image_bytes);
             let ui_context =
                 format_ui_elements_context(&snapshot.elements, &snapshot.window_title);
+
+            eprintln!(
+                "[perf] capture={}ms uia={}ms som={}ms elems={} img_kb={}",
+                capture_ms,
+                uia_ms,
+                som_ms,
+                snapshot.elements.len(),
+                image_bytes.len() / 1024
+            );
 
             Ok(PreparedObservation {
                 screen,
@@ -778,6 +804,44 @@ fn resolve_highlight_bbox(args: &Value, elements: &[UiElement], monitor: &Monito
         width,
         height,
     }
+}
+
+fn strip_old_screenshots(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let last_image_idx = messages.iter().rposition(|m| {
+        matches!(
+            &m.content,
+            Some(MessageContent::Parts(parts))
+                if parts.iter().any(|p| matches!(p, ContentPart::ImageJpegBase64(_)))
+        )
+    });
+
+    messages
+        .iter()
+        .enumerate()
+        .map(|(idx, msg)| {
+            if Some(idx) == last_image_idx {
+                return msg.clone();
+            }
+            match &msg.content {
+                Some(MessageContent::Parts(parts)) => {
+                    let cleaned: Vec<ContentPart> = parts
+                        .iter()
+                        .map(|p| match p {
+                            ContentPart::ImageJpegBase64(_) => {
+                                ContentPart::Text("[previous screenshot omitted]".into())
+                            }
+                            other => other.clone(),
+                        })
+                        .collect();
+                    ChatMessage {
+                        content: Some(MessageContent::Parts(cleaned)),
+                        ..msg.clone()
+                    }
+                }
+                _ => msg.clone(),
+            }
+        })
+        .collect()
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -1884,5 +1948,49 @@ mod tests {
         assert_eq!(r2.y, 1368);
         assert_eq!(r2.width, 128);
         assert_eq!(r2.height, 72);
+    }
+
+    #[test]
+    fn strip_old_screenshots_keeps_only_the_latest_image() {
+        let messages = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: Some(MessageContent::Parts(vec![
+                    ContentPart::Text("step 1".into()),
+                    ContentPart::ImageJpegBase64("IMG1".into()),
+                ])),
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some(MessageContent::Text("ok".into())),
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: Some(MessageContent::Parts(vec![
+                    ContentPart::Text("step 2".into()),
+                    ContentPart::ImageJpegBase64("IMG2".into()),
+                ])),
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+        ];
+
+        let stripped = strip_old_screenshots(&messages);
+        match &stripped[0].content {
+            Some(MessageContent::Parts(parts)) => {
+                assert!(matches!(&parts[1], ContentPart::Text(t) if t.contains("omitted")));
+            }
+            _ => panic!("expected parts"),
+        }
+        match &stripped[2].content {
+            Some(MessageContent::Parts(parts)) => {
+                assert!(matches!(&parts[1], ContentPart::ImageJpegBase64(d) if d == "IMG2"));
+            }
+            _ => panic!("expected parts"),
+        }
     }
 }

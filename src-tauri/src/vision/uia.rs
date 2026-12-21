@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
+use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{
@@ -32,9 +33,10 @@ use crate::vision::{
     VisionError,
 };
 
-const MAX_FOREGROUND_ELEMENTS: usize = 50;
-const MAX_TOTAL_UI_ELEMENTS: usize = 85;
-const MAX_VISITED_NODES: usize = 2000;
+const MAX_FOREGROUND_ELEMENTS: usize = 40;
+const MAX_TOTAL_UI_ELEMENTS: usize = 65;
+const MAX_VISITED_NODES: usize = 450;
+const MAX_WALK_DURATION: Duration = Duration::from_millis(350);
 const MAX_ZORDER_WALK: usize = 512;
 
 pub struct WindowsUiaReader;
@@ -369,12 +371,13 @@ fn collect_elements_from_hwnd(
     max_total: usize,
     elements: &mut Vec<UiElement>,
 ) {
+    let started = Instant::now();
     let mut queue: VecDeque<IUIAutomationElement> = VecDeque::new();
     queue.push_back(root);
     let mut enqueued = 1usize;
 
     while let Some(node) = queue.pop_front() {
-        if elements.len() >= max_total {
+        if elements.len() >= max_total || started.elapsed() >= MAX_WALK_DURATION {
             break;
         }
 

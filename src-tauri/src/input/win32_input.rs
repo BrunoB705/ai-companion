@@ -142,6 +142,9 @@ fn move_cursor_smoothly(
     ensure_not_aborted(abort)?;
     let (steps, delay) = speed_params(speed);
     let start = get_cursor_pos()?;
+    if start == target {
+        return Ok(());
+    }
     let mut expected = start;
 
     for step in 1..=steps {
