@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod commands;
 pub mod input;
 pub mod provider;
 pub mod safety;
@@ -6,9 +7,272 @@ pub mod storage;
 pub mod vision;
 pub mod voice;
 
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
+use std::thread;
+use std::time::Instant;
+
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tokio_util::sync::CancellationToken;
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
+    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+};
+
+use crate::agent::AgentOrchestrator;
+use crate::commands::{emergency_stop, AppState, UnconfiguredProvider};
+use crate::input::{AbortMonitor, Win32InputController};
+use crate::provider::opencode_go::OpenCodeGoProvider;
+use crate::provider::LlmProvider;
+use crate::storage::{KeyringSecretStore, Language, SecretStore, SettingsStore};
+use crate::vision::capture::ActiveMonitorCapture;
+use crate::vision::uia::WindowsUiaReader;
+use crate::voice::{AudioRecorder, PiperSidecarTts, VoiceModelManager, WhisperSidecarStt};
+
+struct EscapeHookContext {
+    abort_monitor: Arc<AbortMonitor>,
+    notify_tx: mpsc::SyncSender<()>,
+    started_at: Instant,
+}
+
+static ESCAPE_HOOK_CONTEXT: OnceLock<EscapeHookContext> = OnceLock::new();
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let settings_store = SettingsStore::new(SettingsStore::default_path());
+    let initial_settings = settings_store.load();
+    let initial_lang = initial_settings.language;
+
+    let secret_store: Arc<dyn SecretStore> = Arc::new(KeyringSecretStore::new());
+    let initial_provider: Option<Arc<dyn LlmProvider>> = secret_store
+        .get_api_key()
+        .ok()
+        .flatten()
+        .filter(|key| !key.trim().is_empty())
+        .map(|key| Arc::new(OpenCodeGoProvider::new(key)) as Arc<dyn LlmProvider>);
+
+    let orchestrator_provider: Arc<dyn LlmProvider> = initial_provider
+        .clone()
+        .unwrap_or_else(|| Arc::new(UnconfiguredProvider));
+
+    let abort_monitor = Arc::new(AbortMonitor::new());
+    let orchestrator = Arc::new(AgentOrchestrator::new(
+        orchestrator_provider,
+        Arc::new(ActiveMonitorCapture),
+        Arc::new(WindowsUiaReader),
+        Arc::new(Win32InputController),
+        Arc::clone(&abort_monitor),
+        std::process::id(),
+    ));
+
+    let models_dir = VoiceModelManager::default_dir();
+    let voice_models = Arc::new(VoiceModelManager::new(models_dir.clone()));
+    let recorder = Arc::new(AudioRecorder::new());
+    let stt = Arc::new(WhisperSidecarStt::new(models_dir.clone(), None));
+    let tts = Arc::new(PiperSidecarTts::new(models_dir, None));
+    let tts_cancel = Arc::new(Mutex::new(CancellationToken::new()));
+    let control_border_active = Arc::new(AtomicBool::new(false));
+    let highlight_active = Arc::new(AtomicBool::new(false));
+
+    let app_state = AppState {
+        settings_store,
+        settings: Mutex::new(initial_settings),
+        secret_store,
+        provider: Arc::new(RwLock::new(initial_provider)),
+        orchestrator: Arc::clone(&orchestrator),
+        abort_monitor: Arc::clone(&abort_monitor),
+        recorder,
+        voice_models,
+        stt,
+        tts,
+        tts_cancel: Arc::clone(&tts_cancel),
+        control_border_active: Arc::clone(&control_border_active),
+        highlight_active: Arc::clone(&highlight_active),
+    };
+
     tauri::Builder::default()
+        .manage(app_state)
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        toggle_dock_window(app);
+                    }
+                })
+                .build(),
+        )
+        .invoke_handler(tauri::generate_handler![
+            commands::get_settings,
+            commands::save_settings,
+            commands::validate_and_save_api_key,
+            commands::list_models,
+            commands::get_usage,
+            commands::start_voice_input,
+            commands::stop_voice_input,
+            commands::send_text_message,
+            commands::advance_guide_step,
+            commands::respond_confirmation,
+            commands::stop_agent,
+            commands::download_voice_pack,
+            commands::get_voice_pack_status,
+        ])
+        .setup(move |app| {
+            let handle = app.handle().clone();
+
+            if let Some(overlay) = app.get_webview_window("overlay") {
+                let _ = overlay.set_ignore_cursor_events(true);
+            }
+
+            if let Err(err) = setup_system_tray(&handle, initial_lang) {
+                eprintln!("No se pudo crear el icono de bandeja: {err}");
+            }
+
+            let toggle_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
+            if let Err(err) = app.global_shortcut().register(toggle_shortcut) {
+                eprintln!("No se pudo registrar el atajo global Ctrl+Shift+Space: {err}");
+            }
+
+            start_escape_hook(
+                handle,
+                Arc::clone(&abort_monitor),
+                Arc::clone(&orchestrator),
+                Arc::clone(&tts_cancel),
+                Arc::clone(&control_border_active),
+                Arc::clone(&highlight_active),
+            );
+
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error al iniciar la aplicación AI Companion");
+}
+
+fn setup_system_tray(app: &AppHandle, lang: Language) -> tauri::Result<()> {
+    let (open_label, settings_label, quit_label) = match lang {
+        Language::Es => ("Abrir", "Configuración", "Salir"),
+        Language::En => ("Open", "Settings", "Quit"),
+    };
+
+    let open_item = MenuItem::with_id(app, "open", open_label, true, None::<&str>)?;
+    let settings_item = MenuItem::with_id(app, "settings", settings_label, true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open_item, &settings_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => show_dock_window(app),
+            "settings" => {
+                show_dock_window(app);
+                let _ = app.emit("ui:open_settings", ());
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    builder.build(app)?;
+    Ok(())
+}
+
+fn toggle_dock_window(app: &AppHandle) {
+    if let Some(dock) = app.get_webview_window("dock") {
+        let visible = dock.is_visible().unwrap_or(false);
+        let focused = dock.is_focused().unwrap_or(false);
+        if visible && focused {
+            let _ = dock.hide();
+        } else {
+            let _ = dock.show();
+            let _ = dock.unminimize();
+            let _ = dock.set_focus();
+        }
+    }
+}
+
+fn show_dock_window(app: &AppHandle) {
+    if let Some(dock) = app.get_webview_window("dock") {
+        let _ = dock.show();
+        let _ = dock.unminimize();
+        let _ = dock.set_focus();
+    }
+}
+
+fn start_escape_hook(
+    app: AppHandle,
+    abort_monitor: Arc<AbortMonitor>,
+    orchestrator: Arc<AgentOrchestrator>,
+    tts_cancel: Arc<Mutex<CancellationToken>>,
+    control_border_active: Arc<AtomicBool>,
+    highlight_active: Arc<AtomicBool>,
+) {
+    let (notify_tx, notify_rx) = mpsc::sync_channel::<()>(8);
+
+    if ESCAPE_HOOK_CONTEXT
+        .set(EscapeHookContext {
+            abort_monitor,
+            notify_tx,
+            started_at: Instant::now(),
+        })
+        .is_err()
+    {
+        return;
+    }
+
+    // Worker separado para no bloquear nunca el callback del hook de teclado Win32.
+    thread::spawn(move || {
+        while notify_rx.recv().is_ok() {
+            emergency_stop(
+                &app,
+                &orchestrator,
+                &tts_cancel,
+                &control_border_active,
+                &highlight_active,
+            );
+        }
+    });
+
+    thread::spawn(|| unsafe {
+        let Ok(_hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0)
+        else {
+            eprintln!("No se pudo instalar el detector global de doble Esc.");
+            return;
+        };
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+}
+
+unsafe extern "system" fn low_level_keyboard_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 && lparam.0 != 0 {
+        let msg_id = wparam.0 as u32;
+        if msg_id == WM_KEYDOWN || msg_id == WM_SYSKEYDOWN {
+            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            if kb.vkCode == u32::from(VK_ESCAPE.0) {
+                if let Some(ctx) = ESCAPE_HOOK_CONTEXT.get() {
+                    let now_ms = ctx.started_at.elapsed().as_millis() as u64;
+                    if ctx.abort_monitor.record_escape_press(now_ms) {
+                        let _ = ctx.notify_tx.try_send(());
+                    }
+                }
+            }
+        }
+    }
+
+    CallNextHookEx(None, code, wparam, lparam)
 }

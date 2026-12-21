@@ -1,0 +1,721 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State};
+use tokio_util::sync::CancellationToken;
+use windows::Win32::Foundation::POINT;
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use xcap::Monitor;
+
+use crate::agent::{AgentEvent, AgentOrchestrator, AgentState};
+use crate::input::AbortMonitor;
+use crate::provider::opencode_go::OpenCodeGoProvider;
+use crate::provider::{
+    pick_default_model, LlmProvider, ProviderError, TurnRequest, TurnResponse, UsageSnapshot,
+    VisionModelInfo,
+};
+use crate::storage::{AppSettings, Language, SecretStore, SettingsStore};
+use crate::vision::{MonitorGeometry, Rect};
+use crate::voice::{
+    AudioRecorder, SttEngine, TtsEngine, VoiceError, VoiceModelManager, VoicePackStatus,
+    PIPER_EN_US_CONFIG, PIPER_EN_US_MODEL, PIPER_ES_ES_CONFIG, PIPER_ES_ES_MODEL,
+    WHISPER_BASE_SPEC,
+};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidateKeyResult {
+    pub models: Vec<VisionModelInfo>,
+    pub selected_model: String,
+    pub usage: UsageSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayHighlightPayload {
+    pub bbox: Rect,
+    pub message: String,
+    pub step_done_button: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceDownloadProgressPayload {
+    pub asset_id: String,
+    pub downloaded: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AssistantMessagePayload {
+    text: String,
+    speech: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfirmationRequestedPayload {
+    id: String,
+    summary: String,
+    reason: String,
+}
+
+pub struct UnconfiguredProvider;
+
+#[async_trait]
+impl LlmProvider for UnconfiguredProvider {
+    async fn list_vision_models(&self) -> Result<Vec<VisionModelInfo>, ProviderError> {
+        Err(ProviderError::InvalidApiKey)
+    }
+
+    async fn get_usage(&self) -> Result<UsageSnapshot, ProviderError> {
+        Err(ProviderError::InvalidApiKey)
+    }
+
+    async fn complete_turn(&self, _req: TurnRequest) -> Result<TurnResponse, ProviderError> {
+        Err(ProviderError::InvalidApiKey)
+    }
+}
+
+pub struct AppState {
+    pub settings_store: SettingsStore,
+    pub settings: Mutex<AppSettings>,
+    pub secret_store: Arc<dyn SecretStore>,
+    pub provider: Arc<RwLock<Option<Arc<dyn LlmProvider>>>>,
+    pub orchestrator: Arc<AgentOrchestrator>,
+    pub abort_monitor: Arc<AbortMonitor>,
+    pub recorder: Arc<AudioRecorder>,
+    pub voice_models: Arc<VoiceModelManager>,
+    pub stt: Arc<dyn SttEngine>,
+    pub tts: Arc<dyn TtsEngine>,
+    pub tts_cancel: Arc<Mutex<CancellationToken>>,
+    pub(crate) control_border_active: Arc<AtomicBool>,
+    pub(crate) highlight_active: Arc<AtomicBool>,
+}
+
+pub fn advance_guide_step_prompt(lang: Language) -> &'static str {
+    match lang {
+        Language::Es => "Ya hice ese paso. Mira la pantalla de nuevo y dime el siguiente paso.",
+        Language::En => {
+            "I completed that step. Look at the screen again and guide me to the next step."
+        }
+    }
+}
+
+pub fn format_storage_error(lang: Language) -> String {
+    match lang {
+        Language::Es => {
+            "No pudimos guardar tu configuración de forma segura. Inténtalo de nuevo.".into()
+        }
+        Language::En => "We couldn't save your settings securely. Please try again.".into(),
+    }
+}
+
+pub fn format_voice_error(err: &VoiceError, lang: Language) -> String {
+    match (err, lang) {
+        (VoiceError::SidecarMissing(_), Language::Es) => {
+            "El componente de voz todavía no está disponible en este equipo.".into()
+        }
+        (VoiceError::SidecarMissing(_), Language::En) => {
+            "The voice component is not available on this computer yet.".into()
+        }
+        (VoiceError::ChecksumMismatch { .. }, Language::Es) => {
+            "El archivo de voz descargado no superó la comprobación de seguridad. Intenta descargarlo de nuevo."
+                .into()
+        }
+        (VoiceError::ChecksumMismatch { .. }, Language::En) => {
+            "The downloaded voice file didn't pass the safety check. Please try downloading it again."
+                .into()
+        }
+        (VoiceError::Download(_), Language::Es) => {
+            "No pudimos descargar el paquete de voz. Revisa tu conexión a internet e inténtalo de nuevo."
+                .into()
+        }
+        (VoiceError::Download(_), Language::En) => {
+            "We couldn't download the voice pack. Please check your internet connection and try again."
+                .into()
+        }
+        (VoiceError::Audio(_), Language::Es) => {
+            "No pudimos acceder al micrófono o al audio. Comprueba que tu micrófono esté conectado y disponible."
+                .into()
+        }
+        (VoiceError::Audio(_), Language::En) => {
+            "We couldn't access your microphone or audio. Make sure your microphone is connected and available."
+                .into()
+        }
+        (VoiceError::Io(_), Language::Es) => {
+            "No pudimos leer o guardar los archivos de voz en este equipo. Inténtalo de nuevo."
+                .into()
+        }
+        (VoiceError::Io(_), Language::En) => {
+            "We couldn't read or save the voice files on this computer. Please try again.".into()
+        }
+        (VoiceError::Process(_), Language::Es) => {
+            "Ocurrió un problema al procesar el audio. Inténtalo de nuevo.".into()
+        }
+        (VoiceError::Process(_), Language::En) => {
+            "Something went wrong while processing audio. Please try again.".into()
+        }
+    }
+}
+
+pub fn physical_bbox_to_logical(bbox: Rect, monitor: &MonitorGeometry) -> Rect {
+    let scale = if monitor.dpi_scale.is_finite() && monitor.dpi_scale > 0.0 {
+        monitor.dpi_scale
+    } else {
+        1.0
+    };
+
+    let rel_x = (i64::from(bbox.x) - i64::from(monitor.origin_x)) as f32;
+    let rel_y = (i64::from(bbox.y) - i64::from(monitor.origin_y)) as f32;
+
+    Rect {
+        x: (rel_x / scale).round() as i32,
+        y: (rel_y / scale).round() as i32,
+        width: (bbox.width.max(0) as f32 / scale).round() as i32,
+        height: (bbox.height.max(0) as f32 / scale).round() as i32,
+    }
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> AppSettings {
+    lock_unpoisoned(&state.settings).clone()
+}
+
+#[tauri::command]
+pub fn save_settings(settings: AppSettings, state: State<'_, AppState>) -> Result<(), String> {
+    let lang = settings.language;
+    state
+        .settings_store
+        .save(&settings)
+        .map_err(|_| format_storage_error(lang))?;
+    *lock_unpoisoned(&state.settings) = settings;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn validate_and_save_api_key(
+    api_key: String,
+    state: State<'_, AppState>,
+) -> Result<ValidateKeyResult, String> {
+    let lang = lock_unpoisoned(&state.settings).language;
+    let trimmed = api_key.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(empty_api_key_message(lang));
+    }
+
+    let candidate = Arc::new(OpenCodeGoProvider::new(trimmed.clone()));
+    let usage = candidate
+        .get_usage()
+        .await
+        .map_err(|err| err.user_message(lang))?;
+    let models = candidate
+        .list_vision_models()
+        .await
+        .map_err(|err| err.user_message(lang))?;
+
+    let selected_model =
+        pick_default_model(&models).ok_or_else(|| no_vision_models_message(lang))?;
+
+    state
+        .secret_store
+        .set_api_key(&trimmed)
+        .map_err(|_| format_storage_error(lang))?;
+
+    let mut updated = lock_unpoisoned(&state.settings).clone();
+    updated.model_id = Some(selected_model.clone());
+    state
+        .settings_store
+        .save(&updated)
+        .map_err(|_| format_storage_error(lang))?;
+
+    *lock_unpoisoned(&state.settings) = updated;
+    let provider_dyn: Arc<dyn LlmProvider> = candidate;
+    *write_unpoisoned(&state.provider) = Some(Arc::clone(&provider_dyn));
+    state.orchestrator.set_provider(provider_dyn);
+
+    Ok(ValidateKeyResult {
+        models,
+        selected_model,
+        usage,
+    })
+}
+
+#[tauri::command]
+pub async fn list_models(state: State<'_, AppState>) -> Result<Vec<VisionModelInfo>, String> {
+    let lang = lock_unpoisoned(&state.settings).language;
+    let provider = require_provider(&state.provider, lang)?;
+    provider
+        .list_vision_models()
+        .await
+        .map_err(|err| err.user_message(lang))
+}
+
+#[tauri::command]
+pub async fn get_usage(state: State<'_, AppState>) -> Result<UsageSnapshot, String> {
+    let lang = lock_unpoisoned(&state.settings).language;
+    let provider = require_provider(&state.provider, lang)?;
+    provider
+        .get_usage()
+        .await
+        .map_err(|err| err.user_message(lang))
+}
+
+#[tauri::command]
+pub fn start_voice_input(state: State<'_, AppState>) -> Result<(), String> {
+    let lang = lock_unpoisoned(&state.settings).language;
+    cancel_tts(&state.tts_cancel);
+    state
+        .recorder
+        .start()
+        .map_err(|err| format_voice_error(&err, lang))
+}
+
+#[tauri::command]
+pub async fn stop_voice_input(state: State<'_, AppState>) -> Result<String, String> {
+    let lang = lock_unpoisoned(&state.settings).language;
+    let recorder = Arc::clone(&state.recorder);
+    let wav_bytes = tokio::task::spawn_blocking(move || recorder.stop_to_wav_16k())
+        .await
+        .map_err(|_| format_voice_error(&VoiceError::Audio("join failed".into()), lang))?
+        .map_err(|err| format_voice_error(&err, lang))?;
+
+    state
+        .stt
+        .transcribe(wav_bytes, lang)
+        .await
+        .map_err(|err| format_voice_error(&err, lang))
+}
+
+#[tauri::command]
+pub fn send_text_message(
+    text: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    spawn_agent_turn(text, &app, &state)
+}
+
+#[tauri::command]
+pub fn advance_guide_step(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let lang = lock_unpoisoned(&state.settings).language;
+    spawn_agent_turn(advance_guide_step_prompt(lang).to_string(), &app, &state)
+}
+
+#[tauri::command]
+pub fn respond_confirmation(approved: bool, state: State<'_, AppState>) -> Result<(), String> {
+    state.orchestrator.resolve_confirmation(approved);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn stop_agent(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    emergency_stop(
+        &app,
+        &state.orchestrator,
+        &state.tts_cancel,
+        &state.control_border_active,
+        &state.highlight_active,
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn download_voice_pack(
+    lang: Language,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<VoicePackStatus, String> {
+    let ui_lang = lock_unpoisoned(&state.settings).language;
+    let specs = match lang {
+        Language::Es => [WHISPER_BASE_SPEC, PIPER_ES_ES_MODEL, PIPER_ES_ES_CONFIG],
+        Language::En => [WHISPER_BASE_SPEC, PIPER_EN_US_MODEL, PIPER_EN_US_CONFIG],
+    };
+
+    for spec in &specs {
+        if state.voice_models.models_dir().join(spec.filename).is_file() {
+            continue;
+        }
+        let app_handle = app.clone();
+        let asset_id = spec.id.to_string();
+        state
+            .voice_models
+            .download_asset(spec, move |downloaded, total| {
+                let _ = app_handle.emit(
+                    "voice:download_progress",
+                    VoiceDownloadProgressPayload {
+                        asset_id: asset_id.clone(),
+                        downloaded,
+                        total,
+                    },
+                );
+            })
+            .await
+            .map_err(|err| format_voice_error(&err, ui_lang))?;
+    }
+
+    Ok(state.voice_models.status())
+}
+
+#[tauri::command]
+pub fn get_voice_pack_status(state: State<'_, AppState>) -> VoicePackStatus {
+    state.voice_models.status()
+}
+
+pub(crate) fn emergency_stop(
+    app: &AppHandle,
+    orchestrator: &AgentOrchestrator,
+    tts_cancel: &Mutex<CancellationToken>,
+    control_border_active: &AtomicBool,
+    highlight_active: &AtomicBool,
+) {
+    orchestrator.abort();
+    cancel_tts(tts_cancel);
+    control_border_active.store(false, Ordering::SeqCst);
+    highlight_active.store(false, Ordering::SeqCst);
+    hide_overlay(app);
+    let _ = app.emit("overlay:control_border", false);
+    let _ = app.emit("overlay:clear", ());
+    let _ = app.emit("agent:state", AgentState::Aborted);
+}
+
+pub(crate) fn cancel_tts(tts_cancel: &Mutex<CancellationToken>) {
+    let mut guard = lock_unpoisoned(tts_cancel);
+    guard.cancel();
+    *guard = CancellationToken::new();
+}
+
+fn replace_tts_token(tts_cancel: &Mutex<CancellationToken>) -> CancellationToken {
+    let mut guard = lock_unpoisoned(tts_cancel);
+    guard.cancel();
+    let next = CancellationToken::new();
+    *guard = next.clone();
+    next
+}
+
+fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(), String> {
+    let settings = lock_unpoisoned(&state.settings).clone();
+    let lang = settings.language;
+
+    if require_provider(&state.provider, lang).is_err() {
+        return Err(missing_api_key_message(lang));
+    }
+
+    let model_id = settings
+        .model_id
+        .ok_or_else(|| missing_model_message(lang))?;
+
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+
+    cancel_tts(&state.tts_cancel);
+
+    let orchestrator = Arc::clone(&state.orchestrator);
+    let tts = Arc::clone(&state.tts);
+    let tts_cancel = Arc::clone(&state.tts_cancel);
+    let control_border_active = Arc::clone(&state.control_border_active);
+    let highlight_active = Arc::clone(&state.highlight_active);
+    let voice_id = settings.voice_id;
+    let mode = settings.mode;
+    let speed = settings.mouse_speed;
+    let app_handle = app.clone();
+
+    let emit: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(move |event| match event {
+        AgentEvent::StateChanged(agent_state) => {
+            let _ = app_handle.emit("agent:state", agent_state);
+        }
+        AgentEvent::AssistantMessage { text, speech } => {
+            let speech_to_play = speech.clone().filter(|s| !s.trim().is_empty());
+            let _ = app_handle.emit(
+                "agent:message",
+                AssistantMessagePayload { text, speech },
+            );
+            if let Some(speak_text) = speech_to_play {
+                let token = replace_tts_token(&tts_cancel);
+                let tts_engine = Arc::clone(&tts);
+                let voice = voice_id.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = tts_engine.speak(&speak_text, &voice, token).await {
+                        eprintln!("TTS playback skipped/failed: {err}");
+                    }
+                });
+            }
+        }
+        AgentEvent::ConfirmationRequested {
+            id,
+            summary,
+            reason,
+        } => {
+            let _ = app_handle.emit(
+                "agent:confirmation",
+                ConfirmationRequestedPayload {
+                    id,
+                    summary,
+                    reason,
+                },
+            );
+        }
+        AgentEvent::Error(message) => {
+            let _ = app_handle.emit("agent:error", message);
+        }
+        AgentEvent::Highlight {
+            bbox,
+            message,
+            step_done_button,
+        } => {
+            highlight_active.store(true, Ordering::SeqCst);
+            let logical_bbox = if let Some(monitor) = position_and_show_overlay(&app_handle) {
+                physical_bbox_to_logical(bbox, &monitor)
+            } else {
+                bbox
+            };
+            let _ = app_handle.emit(
+                "overlay:highlight",
+                OverlayHighlightPayload {
+                    bbox: logical_bbox,
+                    message,
+                    step_done_button,
+                },
+            );
+        }
+        AgentEvent::ClearOverlay => {
+            highlight_active.store(false, Ordering::SeqCst);
+            let _ = app_handle.emit("overlay:clear", ());
+            if !control_border_active.load(Ordering::SeqCst) {
+                hide_overlay(&app_handle);
+            }
+        }
+        AgentEvent::ControlBorder(active) => {
+            control_border_active.store(active, Ordering::SeqCst);
+            if active {
+                let _ = position_and_show_overlay(&app_handle);
+            }
+            let _ = app_handle.emit("overlay:control_border", active);
+            if !active && !highlight_active.load(Ordering::SeqCst) {
+                hide_overlay(&app_handle);
+            }
+        }
+    });
+
+    tauri::async_runtime::spawn(async move {
+        orchestrator
+            .run_turn(trimmed, mode, lang, model_id, speed, emit)
+            .await;
+    });
+
+    Ok(())
+}
+
+fn active_monitor_geometry() -> Option<MonitorGeometry> {
+    let mut cursor = POINT::default();
+    unsafe { GetCursorPos(&mut cursor) }.ok()?;
+    let monitor = Monitor::from_point(cursor.x, cursor.y).ok()?;
+    Some(MonitorGeometry {
+        origin_x: monitor.x().ok()?,
+        origin_y: monitor.y().ok()?,
+        physical_width: monitor.width().ok()?,
+        physical_height: monitor.height().ok()?,
+        dpi_scale: monitor.scale_factor().ok()?,
+    })
+}
+
+fn position_and_show_overlay(app: &AppHandle) -> Option<MonitorGeometry> {
+    let monitor = active_monitor_geometry();
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        if let Some(ref m) = monitor {
+            let _ = overlay.set_position(PhysicalPosition::new(m.origin_x, m.origin_y));
+            let _ = overlay.set_size(PhysicalSize::new(m.physical_width, m.physical_height));
+        }
+        let _ = overlay.set_ignore_cursor_events(true);
+        let _ = overlay.show();
+    }
+    monitor
+}
+
+fn hide_overlay(app: &AppHandle) {
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.hide();
+    }
+}
+
+fn require_provider(
+    slot: &RwLock<Option<Arc<dyn LlmProvider>>>,
+    lang: Language,
+) -> Result<Arc<dyn LlmProvider>, String> {
+    read_unpoisoned(slot)
+        .as_ref()
+        .map(Arc::clone)
+        .ok_or_else(|| missing_api_key_message(lang))
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn read_unpoisoned<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|err| err.into_inner())
+}
+
+fn write_unpoisoned<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|err| err.into_inner())
+}
+
+fn empty_api_key_message(lang: Language) -> String {
+    match lang {
+        Language::Es => "Por favor, escribe tu clave de API antes de continuar.".into(),
+        Language::En => "Please enter your API key before continuing.".into(),
+    }
+}
+
+fn missing_api_key_message(lang: Language) -> String {
+    match lang {
+        Language::Es => "Aún no configuraste tu clave de API. Agrégala en la configuración.".into(),
+        Language::En => "You haven't configured your API key yet. Please add it in settings.".into(),
+    }
+}
+
+fn missing_model_message(lang: Language) -> String {
+    match lang {
+        Language::Es => "Elige un modelo en la configuración antes de enviar un mensaje.".into(),
+        Language::En => "Please choose a model in settings before sending a message.".into(),
+    }
+}
+
+fn no_vision_models_message(lang: Language) -> String {
+    match lang {
+        Language::Es => "No encontramos modelos con visión disponibles para tu cuenta.".into(),
+        Language::En => "We couldn't find any vision models available for your account.".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advance_guide_step_prompt_returns_exact_bilingual_text() {
+        assert_eq!(
+            advance_guide_step_prompt(Language::Es),
+            "Ya hice ese paso. Mira la pantalla de nuevo y dime el siguiente paso."
+        );
+        assert_eq!(
+            advance_guide_step_prompt(Language::En),
+            "I completed that step. Look at the screen again and guide me to the next step."
+        );
+    }
+
+    #[test]
+    fn overlay_highlight_payload_serializes_camel_case() {
+        let payload = OverlayHighlightPayload {
+            bbox: Rect {
+                x: 10,
+                y: 20,
+                width: 100,
+                height: 40,
+            },
+            message: "Haz clic aquí".into(),
+            step_done_button: true,
+        };
+
+        let json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(json["stepDoneButton"], true);
+        assert_eq!(json["message"], "Haz clic aquí");
+        assert_eq!(json["bbox"]["x"], 10);
+        assert_eq!(json["bbox"]["width"], 100);
+        assert!(json.get("step_done_button").is_none());
+    }
+
+    #[test]
+    fn error_formatters_hide_raw_technical_details() {
+        let voice_errors = [
+            VoiceError::SidecarMissing("whisper-cli.exe HTTP 401 os error 2".into()),
+            VoiceError::ChecksumMismatch {
+                expected: "abcd".into(),
+                actual: "HTTP 500 errno 5".into(),
+            },
+            VoiceError::Download("HTTP 401 Unauthorized os error 10054".into()),
+            VoiceError::Audio("errno 16 device busy HTTP 401".into()),
+            VoiceError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "os error 2 errno 2",
+            )),
+            VoiceError::Process("exit code 1 os error 3 HTTP 401".into()),
+        ];
+
+        for lang in [Language::Es, Language::En] {
+            let storage_msg = format_storage_error(lang);
+            assert!(!storage_msg.trim().is_empty());
+            assert_no_technical_leaks(&storage_msg);
+
+            let mut rendered = Vec::new();
+            for err in &voice_errors {
+                let msg = format_voice_error(err, lang);
+                assert!(!msg.trim().is_empty());
+                assert_no_technical_leaks(&msg);
+                rendered.push(msg);
+            }
+
+            assert_ne!(rendered[0], rendered[1]);
+            assert_ne!(rendered[0], rendered[2]);
+            assert_ne!(rendered[0], rendered[3]);
+            assert_ne!(rendered[1], rendered[2]);
+            assert_ne!(rendered[1], rendered[3]);
+            assert_ne!(rendered[2], rendered[3]);
+        }
+    }
+
+    #[test]
+    fn physical_bbox_to_logical_handles_negative_origin_and_dpi() {
+        let monitor = MonitorGeometry {
+            origin_x: -2880,
+            origin_y: -180,
+            physical_width: 2880,
+            physical_height: 1620,
+            dpi_scale: 1.5,
+        };
+        let bbox = Rect {
+            x: -2580,
+            y: 120,
+            width: 300,
+            height: 90,
+        };
+        let logical = physical_bbox_to_logical(bbox, &monitor);
+        assert_eq!(
+            logical,
+            Rect {
+                x: 200,
+                y: 200,
+                width: 200,
+                height: 60,
+            }
+        );
+
+        let fallback = MonitorGeometry {
+            dpi_scale: 0.0,
+            ..monitor
+        };
+        let unscaled = physical_bbox_to_logical(bbox, &fallback);
+        assert_eq!(
+            unscaled,
+            Rect {
+                x: 300,
+                y: 300,
+                width: 300,
+                height: 90,
+            }
+        );
+    }
+
+    fn assert_no_technical_leaks(msg: &str) {
+        let upper = msg.to_uppercase();
+        assert!(!upper.contains("HTTP"), "leaked HTTP in: {msg}");
+        assert!(!msg.contains("401"), "leaked 401 in: {msg}");
+        assert!(!upper.contains("ERRNO"), "leaked errno in: {msg}");
+        assert!(!upper.contains("OS ERROR"), "leaked os error in: {msg}");
+    }
+}
