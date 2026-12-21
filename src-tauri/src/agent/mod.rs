@@ -21,7 +21,7 @@ use crate::vision::{
 };
 
 pub use prompts::{format_ui_elements_context, system_prompt};
-pub use tools::{parse_input_action, tools_for_mode};
+pub use tools::{parse_input_action, resolve_allowed_app, tools_for_mode, AllowedAppTarget};
 
 pub const MAX_AUTONOMOUS_STEPS: usize = 15;
 pub const MAX_CONSECUTIVE_FAILURES: usize = 4;
@@ -359,6 +359,56 @@ impl AgentOrchestrator {
                             return;
                         }
                     }
+                    "open_app" => {
+                        if mode == CompanionMode::Guide {
+                            emit(AgentEvent::Error(guide_mode_blocked_message(lang)));
+                            emit(AgentEvent::ControlBorder(false));
+                            emit(AgentEvent::ClearOverlay);
+                            emit(AgentEvent::StateChanged(AgentState::Idle));
+                            return;
+                        }
+                        let raw_app = extract_string_arg(&call.arguments, "app").unwrap_or_default();
+                        let Some(target) = resolve_allowed_app(&raw_app) else {
+                            consecutive_failures += 1;
+                            tool_results.push(tool_result_msg(
+                                &call.id,
+                                json!({ "ok": false, "error": "app not in allow-list" }),
+                            ));
+                            continue;
+                        };
+                        if self.abort.is_aborted() {
+                            emit_abort(&emit);
+                            return;
+                        }
+                        let launch_res = tokio::task::spawn_blocking(move || launch_allowed_app(target))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                        match launch_res {
+                            Ok(()) => {
+                                let msg = extract_string_arg(&call.arguments, "done_message")
+                                    .or_else(|| response.text.clone())
+                                    .unwrap_or_else(|| default_app_opened_message(lang, &raw_app));
+                                let speech = extract_string_arg(&call.arguments, "speech");
+                                emit(AgentEvent::AssistantMessage {
+                                    text: msg.clone(),
+                                    speech,
+                                });
+                                emit(AgentEvent::ClearOverlay);
+                                emit(AgentEvent::ControlBorder(false));
+                                emit(AgentEvent::StateChanged(AgentState::Idle));
+                                self.record_text_turn(&user_text, &msg);
+                                return;
+                            }
+                            Err(err) => {
+                                consecutive_failures += 1;
+                                tool_results.push(tool_result_msg(
+                                    &call.id,
+                                    json!({ "ok": false, "error": err }),
+                                ));
+                                continue;
+                            }
+                        }
+                    }
                     "click" | "type_text" | "press_keys" | "scroll" => {
                         if mode == CompanionMode::Guide {
                             emit(AgentEvent::Error(guide_mode_blocked_message(lang)));
@@ -510,6 +560,21 @@ impl AgentOrchestrator {
                                 consecutive_failures = 0;
                                 took_action = true;
                                 tool_results.push(tool_result_msg(&call.id, json!({ "ok": true })));
+
+                                if let Some(done_msg) =
+                                    extract_string_arg(&call.arguments, "done_message")
+                                        .filter(|s| !s.trim().is_empty())
+                                {
+                                    emit(AgentEvent::AssistantMessage {
+                                        text: done_msg.clone(),
+                                        speech: extract_string_arg(&call.arguments, "speech"),
+                                    });
+                                    emit(AgentEvent::ClearOverlay);
+                                    emit(AgentEvent::ControlBorder(false));
+                                    emit(AgentEvent::StateChanged(AgentState::Idle));
+                                    self.record_text_turn(&user_text, &done_msg);
+                                    return;
+                                }
                             }
                             Err(InputError::Aborted) => {
                                 emit_abort(&emit);
@@ -698,6 +763,32 @@ impl AgentOrchestrator {
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn launch_allowed_app(target: AllowedAppTarget) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let arg = match target {
+        AllowedAppTarget::Executable(exe) => exe,
+        AllowedAppTarget::Uri(uri) => uri,
+    };
+
+    // Fixed allow-listed literal passed via cmd start so Windows resolves
+    // App Paths (e.g. chrome.exe, excel.exe) and protocol URIs (ms-settings:, spotify:).
+    std::process::Command::new("cmd")
+        .args(["/C", "start", "", arg])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn default_app_opened_message(lang: Language, app: &str) -> String {
+    match lang {
+        Language::Es => format!("Listo, abriendo {app}."),
+        Language::En => format!("Done, opening {app}."),
+    }
 }
 
 fn emit_abort(emit: &Arc<dyn Fn(AgentEvent) + Send + Sync>) {
@@ -1992,5 +2083,73 @@ mod tests {
             }
             _ => panic!("expected parts"),
         }
+    }
+
+    #[test]
+    fn resolve_allowed_app_enforces_strict_allowlist() {
+        assert_eq!(
+            resolve_allowed_app("Google Chrome"),
+            Some(AllowedAppTarget::Executable("chrome.exe"))
+        );
+        assert_eq!(
+            resolve_allowed_app("Configuración"),
+            Some(AllowedAppTarget::Uri("ms-settings:"))
+        );
+        assert_eq!(resolve_allowed_app("powershell"), None);
+        assert_eq!(resolve_allowed_app("cmd"), None);
+        assert_eq!(resolve_allowed_app("chrome & del *"), None);
+    }
+
+    #[tokio::test]
+    async fn done_message_skips_second_llm_verification_turn() {
+        let el = test_element(1, "Abrir carpeta", "Button", false);
+        let llm = Arc::new(MockLlm::with_responses(vec![TurnResponse {
+            text: None,
+            tool_calls: vec![ToolCall {
+                id: "call_click_done".into(),
+                name: "click".into(),
+                arguments: json!({
+                    "element_id": 1,
+                    "done_message": "Listo, ya abrí la carpeta."
+                }),
+            }],
+        }]));
+        let screen = Arc::new(MockScreen::new());
+        let uia = Arc::new(MockUia::new(UiSnapshot {
+            window_title: "Explorador".into(),
+            is_elevated: false,
+            elements: vec![el],
+            focused_is_password: false,
+        }));
+        let input = Arc::new(MockInput::new());
+        let abort = Arc::new(AbortMonitor::new());
+        let orch = AgentOrchestrator::new(
+            llm.clone(),
+            screen.clone(),
+            uia,
+            input.clone(),
+            abort,
+            999,
+        );
+
+        let (events, emit) = event_collector();
+        orch.run_turn(
+            "Abre la carpeta".into(),
+            CompanionMode::Auto,
+            Language::Es,
+            "deepseek-v4.1-flash".into(),
+            MouseSpeed::Normal,
+            emit,
+        )
+        .await;
+
+        assert_eq!(input.executed().len(), 1);
+        assert_eq!(llm.requests().len(), 1, "should skip second LLM call");
+        assert_eq!(screen.count(), 1, "should skip verification re-capture");
+        let captured = events.lock().unwrap().clone();
+        assert!(captured.iter().any(|e| matches!(
+            e,
+            AgentEvent::AssistantMessage { text, .. } if text == "Listo, ya abrí la carpeta."
+        )));
     }
 }

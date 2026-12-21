@@ -9,6 +9,7 @@ pub fn tools_for_mode(mode: CompanionMode) -> Vec<ToolDefinition> {
 
     if mode == CompanionMode::Auto {
         tools.extend([
+            open_app_tool(),
             click_tool(),
             type_text_tool(),
             press_keys_tool(),
@@ -172,10 +173,87 @@ fn highlight_and_explain_tool() -> ToolDefinition {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowedAppTarget {
+    Executable(&'static str),
+    Uri(&'static str),
+}
+
+/// Closed allow-list of safe Windows applications/URIs the agent may launch directly.
+/// Never passes raw LLM text to a shell.
+pub fn resolve_allowed_app(name: &str) -> Option<AllowedAppTarget> {
+    let normalized = name
+        .trim()
+        .to_lowercase()
+        .replace('á', "a")
+        .replace('é', "e")
+        .replace('í', "i")
+        .replace('ó', "o")
+        .replace('ú', "u");
+
+    match normalized.as_str() {
+        "chrome" | "google chrome" => Some(AllowedAppTarget::Executable("chrome.exe")),
+        "edge" | "microsoft edge" => Some(AllowedAppTarget::Executable("msedge.exe")),
+        "firefox" | "mozilla firefox" => Some(AllowedAppTarget::Executable("firefox.exe")),
+        "notepad" | "bloc de notas" => Some(AllowedAppTarget::Executable("notepad.exe")),
+        "calc" | "calculator" | "calculadora" => Some(AllowedAppTarget::Executable("calc.exe")),
+        "explorer" | "file explorer" | "explorador" | "explorador de archivos" => {
+            Some(AllowedAppTarget::Executable("explorer.exe"))
+        }
+        "settings" | "configuracion" | "ajustes" => {
+            Some(AllowedAppTarget::Uri("ms-settings:"))
+        }
+        "paint" | "mspaint" => Some(AllowedAppTarget::Executable("mspaint.exe")),
+        "word" | "microsoft word" => Some(AllowedAppTarget::Executable("winword.exe")),
+        "excel" | "microsoft excel" => Some(AllowedAppTarget::Executable("excel.exe")),
+        "powerpoint" | "microsoft powerpoint" => {
+            Some(AllowedAppTarget::Executable("powerpnt.exe"))
+        }
+        "outlook" | "microsoft outlook" => Some(AllowedAppTarget::Executable("outlook.exe")),
+        "spotify" => Some(AllowedAppTarget::Uri("spotify:")),
+        "whatsapp" => Some(AllowedAppTarget::Uri("whatsapp:")),
+        "vscode" | "visual studio code" | "vs code" => {
+            Some(AllowedAppTarget::Executable("code"))
+        }
+        _ => None,
+    }
+}
+
+fn open_app_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "open_app".into(),
+        description: "Quickly launch a common Windows app by name in one step (chrome, edge, \
+                      firefox, notepad, calculator, explorer, settings, paint, word, excel, \
+                      powerpoint, outlook, spotify, whatsapp, vscode). Use this instead of \
+                      hunting for taskbar or desktop icons when the user just wants to open an app."
+            .into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "app": {
+                    "type": "string",
+                    "description": "App name from the allowed list (e.g. \"chrome\", \"notepad\", \"settings\")"
+                },
+                "done_message": {
+                    "type": "string",
+                    "description": "Friendly reply shown immediately once the app launches"
+                },
+                "speech": {
+                    "type": "string",
+                    "description": "Optional shorter phrase for text-to-speech"
+                }
+            },
+            "required": ["app"]
+        }),
+    }
+}
+
 fn click_tool() -> ToolDefinition {
     ToolDefinition {
         name: "click".into(),
-        description: "Click a UI element by element_id (preferred) or normalized coordinates."
+        description: "Click a UI element by element_id (preferred) or normalized coordinates. \
+                      If this single click finishes the user's request, set done_message to skip \
+                      an extra verification round-trip."
             .into(),
         parameters: json!({
             "type": "object",
@@ -198,6 +276,10 @@ fn click_tool() -> ToolDefinition {
                 },
                 "double": {
                     "type": "boolean"
+                },
+                "done_message": {
+                    "type": "string",
+                    "description": "Optional friendly reply if this click completes the entire task"
                 }
             }
         }),

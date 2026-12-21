@@ -1,9 +1,14 @@
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
-use std::process::Command;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use reqwest::multipart::{Form, Part};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::storage::Language;
@@ -12,7 +17,9 @@ use super::models::WHISPER_BASE_SPEC;
 use super::{configure_background_process, find_sidecar_binary, SttEngine, VoiceError};
 
 const WHISPER_EXE_NAME: &str = "whisper-cli.exe";
+const WHISPER_SERVER_EXE_NAME: &str = "whisper-server.exe";
 const WHISPER_SMALL_FILENAME: &str = "ggml-small.bin";
+const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(12);
 
 const WHISPER_PROMPT_ES: &str = "Abre Google Chrome, Microsoft Edge, Mozilla Firefox, Explorador de archivos, Configuración, Excel, Word, PowerPoint, Outlook, WhatsApp, Spotify, YouTube, Gmail, Bloc de notas, Calculadora.";
 const WHISPER_PROMPT_EN: &str = "Open Google Chrome, Microsoft Edge, Mozilla Firefox, File Explorer, Settings, Excel, Word, PowerPoint, Outlook, WhatsApp, Spotify, YouTube, Gmail, Notepad, Calculator.";
@@ -57,24 +64,160 @@ impl Drop for TempWavFile {
     }
 }
 
+struct WarmWhisperServer {
+    child: Child,
+    port: u16,
+    model_path: PathBuf,
+}
+
+impl Drop for WarmWhisperServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Deserialize)]
+struct ServerInferenceResponse {
+    #[serde(default)]
+    text: String,
+}
+
 pub struct WhisperSidecarStt {
     models_dir: PathBuf,
     bin_path: Option<PathBuf>,
+    server: Mutex<Option<WarmWhisperServer>>,
+    http: reqwest::Client,
 }
 
 impl WhisperSidecarStt {
     pub fn new(models_dir: PathBuf, bin_path: Option<PathBuf>) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("failed to build whisper HTTP client");
         Self {
             models_dir,
             bin_path,
+            server: Mutex::new(None),
+            http,
         }
     }
+
+    fn ensure_server_port(&self, model_path: &Path, threads: usize) -> Option<u16> {
+        let mut guard = self.server.lock().ok()?;
+        if let Some(ref mut srv) = *guard {
+            if srv.model_path == model_path && matches!(srv.child.try_wait(), Ok(None)) {
+                return Some(srv.port);
+            }
+            // Model changed or process exited — drop and respawn cleanly.
+            *guard = None;
+        }
+
+        let server_exe = find_sidecar_binary(WHISPER_SERVER_EXE_NAME, None).ok()?;
+        let port = pick_free_loopback_port()?;
+
+        let mut cmd = Command::new(&server_exe);
+        if let Some(dir) = server_exe.parent() {
+            cmd.current_dir(dir);
+        }
+        configure_background_process(&mut cmd);
+        cmd.arg("-m")
+            .arg(model_path)
+            .arg("-t")
+            .arg(threads.to_string())
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--inference-path")
+            .arg("/inference")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let child = cmd.spawn().ok()?;
+        *guard = Some(WarmWhisperServer {
+            child,
+            port,
+            model_path: model_path.to_path_buf(),
+        });
+
+        let started = Instant::now();
+        while started.elapsed() < SERVER_STARTUP_TIMEOUT {
+            if std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(120),
+            )
+            .is_ok()
+            {
+                return Some(port);
+            }
+            if let Some(ref mut srv) = *guard {
+                if !matches!(srv.child.try_wait(), Ok(None)) {
+                    *guard = None;
+                    return None;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+
+        *guard = None;
+        None
+    }
+
+    async fn transcribe_via_server(
+        &self,
+        port: u16,
+        wav_bytes: Vec<u8>,
+        lang_code: &str,
+        prompt: &str,
+    ) -> Result<String, VoiceError> {
+        let part = Part::bytes(wav_bytes)
+            .file_name("audio.wav")
+            .mime_str("audio/wav")
+            .map_err(|e| VoiceError::Process(e.to_string()))?;
+        let form = Form::new()
+            .part("file", part)
+            .text("language", lang_code.to_string())
+            .text("prompt", prompt.to_string())
+            .text("temperature", "0.0")
+            .text("response_format", "json");
+
+        let url = format!("http://127.0.0.1:{port}/inference");
+        let resp = self
+            .http
+            .post(url)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| VoiceError::Process(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            return Err(VoiceError::Process(format!(
+                "whisper-server HTTP {}",
+                resp.status()
+            )));
+        }
+
+        let body: ServerInferenceResponse = resp
+            .json()
+            .await
+            .map_err(|e| VoiceError::Process(e.to_string()))?;
+        Ok(clean_whisper_transcript(&body.text))
+    }
+}
+
+fn pick_free_loopback_port() -> Option<u16> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    Some(listener.local_addr().ok()?.port())
 }
 
 #[async_trait]
 impl SttEngine for WhisperSidecarStt {
     async fn transcribe(&self, wav_bytes: Vec<u8>, lang: Language) -> Result<String, VoiceError> {
-        let bin_path = find_sidecar_binary(WHISPER_EXE_NAME, self.bin_path.as_deref())?;
+        let stt_start = Instant::now();
         let model_path = resolve_whisper_model(&self.models_dir).ok_or_else(|| {
             VoiceError::Io(std::io::Error::new(
                 ErrorKind::NotFound,
@@ -93,7 +236,25 @@ impl SttEngine for WhisperSidecarStt {
             .map(|n| n.get().clamp(2, 8))
             .unwrap_or(4);
 
-        tokio::task::spawn_blocking(move || {
+        // Fast path: keep whisper-server.exe warm in memory to avoid reloading 487 MB on every turn.
+        if let Some(port) = self.ensure_server_port(&model_path, threads) {
+            match self
+                .transcribe_via_server(port, wav_bytes.clone(), lang_code, prompt)
+                .await
+            {
+                Ok(text) => {
+                    eprintln!("[perf] stt={}ms mode=server", stt_start.elapsed().as_millis());
+                    return Ok(text);
+                }
+                Err(err) => {
+                    eprintln!("[perf] whisper-server fallback to cli: {err}");
+                }
+            }
+        }
+
+        // Fallback path: one-shot whisper-cli.exe subprocess.
+        let bin_path = find_sidecar_binary(WHISPER_EXE_NAME, self.bin_path.as_deref())?;
+        let text = tokio::task::spawn_blocking(move || {
             let temp_wav = TempWavFile(
                 std::env::temp_dir().join(format!("ai-companion-{}.wav", Uuid::new_v4())),
             );
@@ -134,7 +295,10 @@ impl SttEngine for WhisperSidecarStt {
             )))
         })
         .await
-        .map_err(|e| VoiceError::Process(e.to_string()))?
+        .map_err(|e| VoiceError::Process(e.to_string()))??;
+
+        eprintln!("[perf] stt={}ms mode=cli", stt_start.elapsed().as_millis());
+        Ok(text)
     }
 }
 
