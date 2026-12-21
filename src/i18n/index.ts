@@ -40,7 +40,7 @@ export function toFriendlyError(err: unknown, lang: Language): string {
   if (/\b429\b|rate.?limit/i.test(trimmed)) {
     return dict.errors.rateLimited;
   }
-  if (/network|timeout|connection|econnrefused|fetch/i.test(trimmed)) {
+  if (/econnrefused|network error|failed to fetch|dns error|timed out/i.test(trimmed)) {
     return dict.errors.connection;
   }
   if (TECHNICAL_PATTERN.test(trimmed)) {

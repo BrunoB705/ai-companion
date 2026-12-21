@@ -142,6 +142,12 @@ export function getVoicePackStatus(): Promise<VoicePackStatus> {
   return invoke<VoicePackStatus>("get_voice_pack_status");
 }
 
+export function setDockSize(width: number, height: number): Promise<void> {
+  return invoke<void>("set_dock_size", { width, height }).catch(() => {
+    // Ignore when running outside the Tauri runtime (e.g. unit tests or browser preview).
+  });
+}
+
 export function onAgentState(cb: (state: AgentState) => void): Promise<UnlistenFn> {
   return listen<AgentState>("agent:state", (event) => cb(event.payload));
 }

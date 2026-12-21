@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 use tokio_util::sync::CancellationToken;
 use windows::Win32::Foundation::POINT;
@@ -538,14 +538,17 @@ fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(
         }
         AgentEvent::Highlight {
             bbox,
+            monitor,
             message,
             step_done_button,
         } => {
             highlight_active.store(true, Ordering::SeqCst);
-            let logical_bbox = if let Some(monitor) = position_and_show_overlay(&app_handle) {
-                physical_bbox_to_logical(bbox, &monitor)
+            let logical_bbox = if let Some(target_monitor) =
+                position_and_show_overlay(&app_handle, Some(monitor))
+            {
+                physical_bbox_to_logical(bbox, &target_monitor)
             } else {
-                bbox
+                physical_bbox_to_logical(bbox, &monitor)
             };
             let _ = app_handle.emit(
                 "overlay:highlight",
@@ -566,7 +569,7 @@ fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(
         AgentEvent::ControlBorder(active) => {
             control_border_active.store(active, Ordering::SeqCst);
             if active {
-                let _ = position_and_show_overlay(&app_handle);
+                let _ = position_and_show_overlay(&app_handle, None);
             }
             let _ = app_handle.emit("overlay:control_border", active);
             if !active && !highlight_active.load(Ordering::SeqCst) {
@@ -598,8 +601,22 @@ fn active_monitor_geometry() -> Option<MonitorGeometry> {
     })
 }
 
-fn position_and_show_overlay(app: &AppHandle) -> Option<MonitorGeometry> {
-    let monitor = active_monitor_geometry();
+#[tauri::command]
+pub fn set_dock_size(app: AppHandle, width: u32, height: u32) -> Result<(), String> {
+    let clamped_w = width.clamp(380, 900) as f64;
+    let clamped_h = height.clamp(200, 860) as f64;
+    if let Some(dock) = app.get_webview_window("dock") {
+        dock.set_size(LogicalSize::new(clamped_w, clamped_h))
+            .map_err(|_| String::new())?;
+    }
+    Ok(())
+}
+
+fn position_and_show_overlay(
+    app: &AppHandle,
+    monitor_override: Option<MonitorGeometry>,
+) -> Option<MonitorGeometry> {
+    let monitor = monitor_override.or_else(active_monitor_geometry);
     if let Some(overlay) = app.get_webview_window("overlay") {
         if let Some(ref m) = monitor {
             let _ = overlay.set_position(PhysicalPosition::new(m.origin_x, m.origin_y));

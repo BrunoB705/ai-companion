@@ -9,6 +9,7 @@ import {
   getUsage,
   onOpenSettings,
   saveSettings,
+  setDockSize,
   type AppSettings,
   type CompanionMode,
   type Language,
@@ -108,6 +109,15 @@ export default function App() {
     document.documentElement.lang = updated.language;
     setSettings(updated);
   }, []);
+
+  useEffect(() => {
+    if (!settings) return;
+    if (!settings.onboardingComplete || settingsOpen) {
+      void setDockSize(480, 620);
+    } else {
+      void setDockSize(460, 340);
+    }
+  }, [settings?.onboardingComplete, settingsOpen]);
 
   if (loadError) {
     const dict = t(FALLBACK_LANG);

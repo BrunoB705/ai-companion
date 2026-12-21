@@ -132,6 +132,7 @@ pub fn run() {
             commands::stop_agent,
             commands::download_voice_pack,
             commands::get_voice_pack_status,
+            commands::set_dock_size,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

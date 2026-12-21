@@ -51,6 +51,8 @@ pub struct UiSnapshot {
     pub window_title: String,
     pub is_elevated: bool,
     pub elements: Vec<UiElement>,
+    #[serde(default)]
+    pub focused_is_password: bool,
 }
 
 #[derive(Debug, Error)]

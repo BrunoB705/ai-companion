@@ -38,13 +38,17 @@ export default function OverlayApp() {
     const unlisteners: Array<() => void> = [];
 
     const register = (promise: Promise<() => void>) => {
-      void promise.then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlisteners.push(fn);
-        }
-      });
+      void promise
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlisteners.push(fn);
+          }
+        })
+        .catch(() => {
+          // Ignore when rendered outside the Tauri runtime.
+        });
     };
 
     register(

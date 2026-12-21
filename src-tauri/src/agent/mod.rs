@@ -42,7 +42,7 @@ pub enum AgentState {
     Aborted,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AgentEvent {
     StateChanged(AgentState),
@@ -52,6 +52,7 @@ pub enum AgentEvent {
     },
     Highlight {
         bbox: Rect,
+        monitor: MonitorGeometry,
         message: String,
         step_done_button: bool,
     },
@@ -275,6 +276,7 @@ impl AgentOrchestrator {
                         );
                         emit(AgentEvent::Highlight {
                             bbox,
+                            monitor: observation.screen.monitor,
                             message: message.clone(),
                             step_done_button: mode == CompanionMode::Guide,
                         });
@@ -416,12 +418,7 @@ impl AgentOrchestrator {
                             llm_iterations_in_batch = 0;
                         }
 
-                        // Conservative guard until UiSnapshot tracks UIA GetFocusedElement().
-                        let focused_is_password = observation
-                            .snapshot
-                            .elements
-                            .iter()
-                            .any(|el| el.is_password);
+                        let focused_is_password = observation.snapshot.focused_is_password;
 
                         match SafetyGuard::evaluate(
                             &action,
@@ -1153,6 +1150,7 @@ mod tests {
             window_title: "Inicio".into(),
             is_elevated: false,
             elements: vec![el.clone()],
+            focused_is_password: false,
         }));
         let input = Arc::new(MockInput::new());
         let abort = Arc::new(AbortMonitor::new());
@@ -1181,10 +1179,11 @@ mod tests {
         }
 
         let captured = events.lock().unwrap().clone();
+        let expected_monitor = test_monitor();
         assert!(captured.iter().any(|e| matches!(
             e,
-            AgentEvent::Highlight { bbox, message, step_done_button: true }
-                if *bbox == el.bbox && message.contains("Configuración")
+            AgentEvent::Highlight { bbox, monitor, message, step_done_button: true }
+                if *bbox == el.bbox && *monitor == expected_monitor && message.contains("Configuración")
         )));
         assert!(captured
             .iter()
@@ -1240,6 +1239,7 @@ mod tests {
             window_title: "Explorador".into(),
             is_elevated: false,
             elements: vec![el],
+            focused_is_password: false,
         }));
         let input = Arc::new(MockInput::new());
         let abort = Arc::new(AbortMonitor::new());
@@ -1306,6 +1306,7 @@ mod tests {
             window_title: "Correo".into(),
             is_elevated: false,
             elements: vec![el],
+            focused_is_password: false,
         }));
         let input = Arc::new(MockInput::new());
         let abort = Arc::new(AbortMonitor::new());
@@ -1368,6 +1369,7 @@ mod tests {
             window_title: "Iniciar sesión".into(),
             is_elevated: false,
             elements: vec![el],
+            focused_is_password: true,
         }));
         let input = Arc::new(MockInput::new());
         let abort = Arc::new(AbortMonitor::new());
@@ -1415,6 +1417,7 @@ mod tests {
             window_title: "Control de cuentas de usuario".into(),
             is_elevated: true,
             elements: vec![el],
+            focused_is_password: false,
         }));
         let input = Arc::new(MockInput::new());
         let abort = Arc::new(AbortMonitor::new());
@@ -1462,6 +1465,7 @@ mod tests {
             window_title: "Asistente".into(),
             is_elevated: false,
             elements: vec![el],
+            focused_is_password: false,
         }));
         let input = Arc::new(MockInput::new());
         let abort = Arc::new(AbortMonitor::new());
@@ -1519,6 +1523,7 @@ mod tests {
             window_title: "Ventana".into(),
             is_elevated: false,
             elements: vec![el],
+            focused_is_password: false,
         }));
         let input = Arc::new(MockInput::new());
         let abort = Arc::new(AbortMonitor::new());
@@ -1592,6 +1597,7 @@ mod tests {
             window_title: "Ventana".into(),
             is_elevated: false,
             elements: vec![el1, el2],
+            focused_is_password: false,
         }));
         let input = Arc::new(MockInput::new());
         let abort = Arc::new(AbortMonitor::new());
@@ -1663,6 +1669,7 @@ mod tests {
             window_title: "Ventana".into(),
             is_elevated: false,
             elements: vec![el.clone()],
+            focused_is_password: false,
         }));
         let input = Arc::new(MockInput::new());
         let abort = Arc::new(AbortMonitor::new());
@@ -1707,6 +1714,7 @@ mod tests {
             window_title: "Window".into(),
             is_elevated: false,
             elements: vec![el],
+            focused_is_password: false,
         }));
         let input2 = Arc::new(MockInput::new());
         let abort2 = Arc::new(AbortMonitor::new());
@@ -1737,5 +1745,60 @@ mod tests {
         assert!(captured2
             .iter()
             .any(|e| matches!(e, AgentEvent::StateChanged(AgentState::Idle))));
+    }
+
+    #[tokio::test]
+    async fn login_window_allows_typing_username_when_password_not_focused() {
+        let user_field = test_element(1, "Email", "Edit", false);
+        let pass_field = test_element(2, "Contraseña", "Edit", true);
+        let llm = Arc::new(MockLlm::with_responses(vec![
+            TurnResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    id: "call_type_user".into(),
+                    name: "type_text".into(),
+                    arguments: json!({
+                        "text": "user@example.com",
+                        "press_enter": false
+                    }),
+                }],
+            },
+            TurnResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    id: "call_finish".into(),
+                    name: "finish".into(),
+                    arguments: json!({ "message": "Usuario escrito." }),
+                }],
+            },
+        ]));
+        let screen = Arc::new(MockScreen::new());
+        let uia = Arc::new(MockUia::new(UiSnapshot {
+            window_title: "Iniciar sesión".into(),
+            is_elevated: false,
+            elements: vec![user_field, pass_field],
+            focused_is_password: false,
+        }));
+        let input = Arc::new(MockInput::new());
+        let abort = Arc::new(AbortMonitor::new());
+        let orch = AgentOrchestrator::new(llm, screen, uia, input.clone(), abort, 999);
+
+        let (_events, emit) = event_collector();
+        orch.run_turn(
+            "Escribe mi correo".into(),
+            CompanionMode::Auto,
+            Language::Es,
+            "deepseek-v4.1-flash".into(),
+            MouseSpeed::Normal,
+            emit,
+        )
+        .await;
+
+        let executed = input.executed();
+        assert_eq!(executed.len(), 1);
+        assert!(matches!(
+            &executed[0],
+            InputAction::TypeText { text, press_enter: false } if text == "user@example.com"
+        ));
     }
 }

@@ -251,6 +251,7 @@ impl UiAutomationReader for WindowsUiaReader {
                 window_title: String::new(),
                 is_elevated: false,
                 elements: Vec::new(),
+                focused_is_password: false,
             });
         }
 
@@ -259,6 +260,7 @@ impl UiAutomationReader for WindowsUiaReader {
                 window_title: String::new(),
                 is_elevated: false,
                 elements: Vec::new(),
+                focused_is_password: false,
             });
         };
 
@@ -277,6 +279,7 @@ impl UiAutomationReader for WindowsUiaReader {
                     window_title,
                     is_elevated: true,
                     elements: Vec::new(),
+                    focused_is_password: false,
                 });
             }
             Err(e) => return Err(VisionError::Uia(format!("ElementFromHandle failed: {e}"))),
@@ -366,10 +369,25 @@ impl UiAutomationReader for WindowsUiaReader {
             }
         }
 
+        let focused_is_password = match unsafe { automation.GetFocusedElement() } {
+            Ok(focused) => {
+                let focused_pid = unsafe { focused.CurrentProcessId() }.unwrap_or(0);
+                if focused_pid == exclude_pid as i32 {
+                    false
+                } else {
+                    unsafe { focused.CurrentIsPassword() }
+                        .map(|b| b.as_bool())
+                        .unwrap_or(false)
+                }
+            }
+            Err(_) => elements.iter().any(|el| el.is_password),
+        };
+
         Ok(UiSnapshot {
             window_title,
             is_elevated,
             elements,
+            focused_is_password,
         })
     }
 }

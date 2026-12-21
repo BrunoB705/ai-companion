@@ -18,74 +18,59 @@ pub struct VoiceAssetSpec {
     pub filename: &'static str,
 }
 
-/// Modelo Whisper multilingüe `base` (ggml).
-/// NOTA: el hash SHA-256 es un marcador de posición y debe fijarse a un digest
-/// SHA-256 real de 64 caracteres hexadecimales (y una revisión fijada en lugar
-/// de `main`) antes de publicar la versión de producción.
+/// Modelo Whisper multilingüe `base` (ggml), fijado a commit y SHA-256 verificados.
 pub const WHISPER_BASE_SPEC: VoiceAssetSpec = VoiceAssetSpec {
     id: "whisper-base",
-    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
-    sha256: "REPLACE_WITH_PINNED_SHA256_BEFORE_RELEASE",
+    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin",
+    sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
     filename: "ggml-base.bin",
 };
 
-/// Voz Piper español de España (`es_ES-davefx-medium.onnx`).
-/// NOTA: el hash SHA-256 es un marcador de posición pendiente de fijar antes
-/// del lanzamiento en producción.
+/// Voz Piper español de España (`es_ES-davefx-medium.onnx`), fijada a commit y SHA-256 verificados.
 pub const PIPER_ES_ES_MODEL: VoiceAssetSpec = VoiceAssetSpec {
     id: "piper-es-es-model",
-    url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_ES/davefx/medium/es_ES-davefx-medium.onnx",
-    sha256: "REPLACE_WITH_PINNED_SHA256_BEFORE_RELEASE",
+    url: "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/es/es_ES/davefx/medium/es_ES-davefx-medium.onnx",
+    sha256: "d2c9224e122321aac3c33343957fff4d0f465226cb74c66b0f520ca3f8c0dd07",
     filename: "es_ES-davefx-medium.onnx",
 };
 
-/// Configuración JSON de la voz Piper `es_ES-davefx-medium`.
-/// NOTA: el hash SHA-256 es un marcador de posición pendiente de fijar antes
-/// del lanzamiento en producción.
+/// Configuración JSON de la voz Piper `es_ES-davefx-medium`, fijada a commit y SHA-256 verificados.
 pub const PIPER_ES_ES_CONFIG: VoiceAssetSpec = VoiceAssetSpec {
     id: "piper-es-es-config",
-    url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_ES/davefx/medium/es_ES-davefx-medium.onnx.json",
-    sha256: "REPLACE_WITH_PINNED_SHA256_BEFORE_RELEASE",
+    url: "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/es/es_ES/davefx/medium/es_ES-davefx-medium.onnx.json",
+    sha256: "7d82d069eccca0f87963bd23c33166fe1ef6d24a6b231543931bfe692397f256",
     filename: "es_ES-davefx-medium.onnx.json",
 };
 
-/// Voz Piper inglés de Estados Unidos (`en_US-lessac-medium.onnx`).
-/// NOTA: el hash SHA-256 es un marcador de posición pendiente de fijar antes
-/// del lanzamiento en producción.
+/// Voz Piper inglés de Estados Unidos (`en_US-lessac-medium.onnx`), fijada a commit y SHA-256 verificados.
 pub const PIPER_EN_US_MODEL: VoiceAssetSpec = VoiceAssetSpec {
     id: "piper-en-us-model",
-    url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx",
-    sha256: "REPLACE_WITH_PINNED_SHA256_BEFORE_RELEASE",
+    url: "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/lessac/medium/en_US-lessac-medium.onnx",
+    sha256: "5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f",
     filename: "en_US-lessac-medium.onnx",
 };
 
-/// Configuración JSON de la voz Piper `en_US-lessac-medium`.
-/// NOTA: el hash SHA-256 es un marcador de posición pendiente de fijar antes
-/// del lanzamiento en producción.
+/// Configuración JSON de la voz Piper `en_US-lessac-medium`, fijada a commit y SHA-256 verificados.
 pub const PIPER_EN_US_CONFIG: VoiceAssetSpec = VoiceAssetSpec {
     id: "piper-en-us-config",
-    url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json",
-    sha256: "REPLACE_WITH_PINNED_SHA256_BEFORE_RELEASE",
+    url: "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json",
+    sha256: "efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0",
     filename: "en_US-lessac-medium.onnx.json",
 };
 
-/// Voz Piper español de México (`es_MX-ald-medium.onnx`).
-/// NOTA: el hash SHA-256 es un marcador de posición pendiente de fijar antes
-/// del lanzamiento en producción.
+/// Voz Piper español de México (`es_MX-ald-medium.onnx`), fijada a commit y SHA-256 verificados.
 pub const PIPER_ES_MX_MODEL: VoiceAssetSpec = VoiceAssetSpec {
     id: "piper-es-mx-model",
-    url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_MX/ald/medium/es_MX-ald-medium.onnx",
-    sha256: "REPLACE_WITH_PINNED_SHA256_BEFORE_RELEASE",
+    url: "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/es/es_MX/ald/medium/es_MX-ald-medium.onnx",
+    sha256: "6ca4b9bc22b3fa19792c212822186fa0f34cb73c1bdced6be83e4038aa946e10",
     filename: "es_MX-ald-medium.onnx",
 };
 
-/// Configuración JSON de la voz Piper `es_MX-ald-medium`.
-/// NOTA: el hash SHA-256 es un marcador de posición pendiente de fijar antes
-/// del lanzamiento en producción.
+/// Configuración JSON de la voz Piper `es_MX-ald-medium`, fijada a commit y SHA-256 verificados.
 pub const PIPER_ES_MX_CONFIG: VoiceAssetSpec = VoiceAssetSpec {
     id: "piper-es-mx-config",
-    url: "https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_MX/ald/medium/es_MX-ald-medium.onnx.json",
-    sha256: "REPLACE_WITH_PINNED_SHA256_BEFORE_RELEASE",
+    url: "https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/es/es_MX/ald/medium/es_MX-ald-medium.onnx.json",
+    sha256: "94bd0137c7736b2b13ec5c04943e4a0a121b2793ad4bf20c64d625365839edc9",
     filename: "es_MX-ald-medium.onnx.json",
 };
 
@@ -129,6 +114,12 @@ impl VoiceModelManager {
                 "nombre de archivo inválido: {}",
                 spec.filename
             )));
+        }
+        if spec.sha256.len() != 64 || !spec.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(VoiceError::ChecksumMismatch {
+                expected: spec.sha256.to_string(),
+                actual: String::new(),
+            });
         }
 
         fs::create_dir_all(&self.models_dir)?;
@@ -340,5 +331,36 @@ mod tests {
                 piper_en_ready: true,
             }
         );
+    }
+
+    #[test]
+    fn all_builtin_voice_specs_have_pinned_urls_and_valid_sha256() {
+        let specs = [
+            WHISPER_BASE_SPEC,
+            PIPER_ES_ES_MODEL,
+            PIPER_ES_ES_CONFIG,
+            PIPER_EN_US_MODEL,
+            PIPER_EN_US_CONFIG,
+            PIPER_ES_MX_MODEL,
+            PIPER_ES_MX_CONFIG,
+        ];
+        for spec in specs {
+            assert!(
+                !spec.url.contains("/resolve/main/"),
+                "{} must pin a commit revision instead of main",
+                spec.id
+            );
+            assert_eq!(
+                spec.sha256.len(),
+                64,
+                "{} must have a 64-char SHA-256 hex digest",
+                spec.id
+            );
+            assert!(
+                spec.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{} SHA-256 must be valid hex",
+                spec.id
+            );
+        }
     }
 }

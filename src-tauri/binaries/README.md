@@ -40,18 +40,17 @@ Los modelos no se empaquetan en el instalador. Se descargan bajo demanda en:
 
 Archivos declarados en `src-tauri/src/voice/models.rs`:
 
-| ID | Archivo | URL en Hugging Face |
+| ID | Archivo | URL en Hugging Face (commit fijado) |
 | --- | --- | --- |
-| `whisper-base` | `ggml-base.bin` | `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin` |
-| `piper-es-es-model` | `es_ES-davefx-medium.onnx` | `https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_ES/davefx/medium/es_ES-davefx-medium.onnx` |
-| `piper-es-es-config` | `es_ES-davefx-medium.onnx.json` | `https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_ES/davefx/medium/es_ES-davefx-medium.onnx.json` |
-| `piper-en-us-model` | `en_US-lessac-medium.onnx` | `https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx` |
-| `piper-en-us-config` | `en_US-lessac-medium.onnx.json` | `https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json` |
-| `piper-es-mx-model` | `es_MX-ald-medium.onnx` | `https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_MX/ald/medium/es_MX-ald-medium.onnx` |
-| `piper-es-mx-config` | `es_MX-ald-medium.onnx.json` | `https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_MX/ald/medium/es_MX-ald-medium.onnx.json` |
+| `whisper-base` | `ggml-base.bin` | `https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin` |
+| `piper-es-es-model` | `es_ES-davefx-medium.onnx` | `https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/es/es_ES/davefx/medium/es_ES-davefx-medium.onnx` |
+| `piper-es-es-config` | `es_ES-davefx-medium.onnx.json` | `https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/es/es_ES/davefx/medium/es_ES-davefx-medium.onnx.json` |
+| `piper-en-us-model` | `en_US-lessac-medium.onnx` | `https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/lessac/medium/en_US-lessac-medium.onnx` |
+| `piper-en-us-config` | `en_US-lessac-medium.onnx.json` | `https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json` |
+| `piper-es-mx-model` | `es_MX-ald-medium.onnx` | `https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/es/es_MX/ald/medium/es_MX-ald-medium.onnx` |
+| `piper-es-mx-config` | `es_MX-ald-medium.onnx.json` | `https://huggingface.co/rhasspy/piper-voices/resolve/496a42ec36e99a5b544de784a102fbbb35b9967d/es/es_MX/ald/medium/es_MX-ald-medium.onnx.json` |
 
-### Pendiente antes de distribución en producción
+### Verificación e integridad
 
-- En `src-tauri/src/voice/models.rs`, todos los campos `sha256` contienen actualmente el marcador `REPLACE_WITH_PINNED_SHA256_BEFORE_RELEASE`.
-- Antes de publicar una versión final, fija cada URL a un commit específico de Hugging Face (en lugar de `main`) y reemplaza cada `sha256` por el digest SHA-256 real de 64 caracteres hexadecimales. La descarga verifica estrictamente el hash y elimina el archivo `.part` si no coincide.
+- Todas las URLs en `src-tauri/src/voice/models.rs` están fijadas a revisiones de commit específicas de Hugging Face y a sus digests SHA-256 reales de 64 caracteres hexadecimales. La descarga verifica estrictamente el hash y elimina el archivo `.part` si no coincide.
 - Para empaquetar `whisper-cli.exe` y `piper.exe` dentro del instalador mediante `bundle.externalBin` de Tauri en el futuro, deben renombrarse con el sufijo del target triple de Windows (p. ej. `whisper-cli-x86_64-pc-windows-msvc.exe` y `piper-x86_64-pc-windows-msvc.exe`).
