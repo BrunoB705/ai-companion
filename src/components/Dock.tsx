@@ -7,8 +7,11 @@ import {
   onAgentMessage,
   onAgentState,
   onAgentTextDelta,
+  onHandsFreeState,
+  onVoiceTranscript,
   respondConfirmation,
   sendTextMessage,
+  setHandsFreeActive,
   startVoiceInput,
   stopAgent,
   stopVoiceInput,
@@ -85,6 +88,7 @@ export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProp
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [inputText, setInputText] = useState("");
   const [recording, setRecording] = useState(false);
+  const [handsFreeActive, setHandsFreeActiveState] = useState(false);
   const [busyVoice, setBusyVoice] = useState(false);
 
   const dict = t(settings.language);
@@ -144,6 +148,23 @@ export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProp
       }),
     );
 
+    register(
+      onVoiceTranscript((text) => {
+        const trimmed = text.trim();
+        if (trimmed) {
+          setStreamingText("");
+          setLastUserText(trimmed);
+          setErrorMessage(null);
+        }
+      }),
+    );
+
+    register(
+      onHandsFreeState((active) => {
+        setHandsFreeActiveState(active);
+      }),
+    );
+
     return () => {
       disposed = true;
       for (const unlisten of unlisteners) {
@@ -176,6 +197,7 @@ export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProp
       setBusyVoice(true);
       try {
         await startVoiceInput();
+        setHandsFreeActiveState(false);
         setRecording(true);
         setAgentState("listening");
       } catch (err) {
@@ -200,6 +222,23 @@ export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProp
       }
     } catch (err) {
       setAgentState("idle");
+      setErrorMessage(toFriendlyError(err, settings.language));
+    } finally {
+      setBusyVoice(false);
+    }
+  }
+
+  async function handleToggleHandsFree() {
+    if (busyVoice) return;
+    setErrorMessage(null);
+    setBusyVoice(true);
+    try {
+      const next = await setHandsFreeActive(!handsFreeActive);
+      setHandsFreeActiveState(next);
+      if (next) {
+        setRecording(false);
+      }
+    } catch (err) {
       setErrorMessage(toFriendlyError(err, settings.language));
     } finally {
       setBusyVoice(false);
@@ -309,14 +348,30 @@ export function Dock({ settings, usage, onModeChange, onOpenSettings }: DockProp
 
       {/* Live status pill & contextual actions */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span
-          role="status"
-          aria-live="polite"
-          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${stateBadgeClass(agentState)}`}
-        >
-          <span className="h-2 w-2 rounded-full bg-current opacity-80" aria-hidden="true" />
-          {dict.dock.states[agentState]}
-        </span>
+        <div className="flex items-center gap-1.5">
+          <span
+            role="status"
+            aria-live="polite"
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${stateBadgeClass(agentState)}`}
+          >
+            <span className="h-2 w-2 rounded-full bg-current opacity-80" aria-hidden="true" />
+            {dict.dock.states[agentState]}
+          </span>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleHandsFree()}
+            disabled={busyVoice}
+            aria-pressed={handsFreeActive}
+            className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 disabled:opacity-60 ${
+              handsFreeActive
+                ? "border-emerald-300 bg-emerald-100 text-emerald-900"
+                : "border-stone-200 bg-white text-stone-700 hover:bg-stone-100"
+            }`}
+          >
+            {handsFreeActive ? dict.dock.handsFreeOn : dict.dock.handsFreeOff}
+          </button>
+        </div>
 
         {showStop && (
           <button

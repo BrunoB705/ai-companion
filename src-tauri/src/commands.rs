@@ -22,7 +22,8 @@ use crate::provider::{
 use crate::storage::{AppSettings, Language, SecretStore, SettingsStore};
 use crate::vision::{MonitorGeometry, Rect};
 use crate::voice::{
-    compute_summary, read_jsonl, AudioRecorder, LatencySummary, SttEngine, TtsEngine,
+    compute_summary, read_jsonl, AudioRecorder, HandsFreeCallbacks, HandsFreeConfig,
+    HandsFreeController, HandsFreeEvent, LatencySummary, SttEngine, TtsEngine,
     TurnLatencyTracker, VoiceError, VoiceModelManager, VoicePackStatus, PIPER_EN_US_CONFIG,
     PIPER_EN_US_MODEL, PIPER_ES_ES_CONFIG, PIPER_ES_ES_MODEL, WHISPER_BASE_SPEC,
 };
@@ -56,6 +57,15 @@ pub struct VoiceDownloadProgressPayload {
 struct AssistantMessagePayload {
     text: String,
     speech: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceDiagnostics {
+    pub hands_free_active: bool,
+    pub whisper_backend: String,
+    pub whisper_model: Option<String>,
+    pub vad_ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,11 +112,13 @@ pub struct AppState {
     pub orchestrator: Arc<AgentOrchestrator>,
     pub abort_monitor: Arc<AbortMonitor>,
     pub recorder: Arc<AudioRecorder>,
+    pub hands_free: Arc<HandsFreeController>,
     pub voice_models: Arc<VoiceModelManager>,
     pub stt: Arc<dyn SttEngine>,
     pub tts: Arc<dyn TtsEngine>,
     pub tts_cancel: Arc<Mutex<CancellationToken>>,
     pub turn_cancel: Arc<Mutex<CancellationToken>>,
+    pub current_agent_state: Arc<Mutex<AgentState>>,
     pub last_voice_timing: Arc<Mutex<Option<(Instant, u64)>>>,
     pub(crate) control_border_active: Arc<AtomicBool>,
     pub(crate) highlight_active: Arc<AtomicBool>,
@@ -343,8 +355,12 @@ pub async fn get_usage(state: State<'_, AppState>) -> Result<UsageSnapshot, Stri
 }
 
 #[tauri::command]
-pub fn start_voice_input(state: State<'_, AppState>) -> Result<(), String> {
+pub fn start_voice_input(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let lang = lock_unpoisoned(&state.settings).language;
+    if state.hands_free.is_active() {
+        state.hands_free.stop();
+        let _ = app.emit("voice:hands_free_state", false);
+    }
     cancel_tts(&state.tts_cancel);
     state
         .recorder
@@ -395,12 +411,158 @@ pub fn respond_confirmation(approved: bool, state: State<'_, AppState>) -> Resul
 }
 
 #[tauri::command]
+pub fn set_hands_free_active(
+    active: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    if !active {
+        state.hands_free.stop();
+        let _ = app.emit("voice:hands_free_state", false);
+        return Ok(false);
+    }
+
+    let settings = lock_unpoisoned(&state.settings).clone();
+    let lang = settings.language;
+    let config = HandsFreeConfig {
+        silence_end_ms: settings.vad_silence_ms.clamp(250, 2000),
+        barge_in_enabled: settings.barge_in_enabled,
+        echo_guard_mode: settings.echo_guard_mode,
+    };
+
+    let tts_for_speaking = Arc::clone(&state.tts);
+    let current_state_for_speaking = Arc::clone(&state.current_agent_state);
+    let is_assistant_speaking: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        if tts_for_speaking.is_speaking() {
+            return true;
+        }
+        matches!(
+            *lock_unpoisoned(&current_state_for_speaking),
+            AgentState::Speaking | AgentState::Thinking | AgentState::Capturing
+        )
+    });
+
+    let current_state_for_block = Arc::clone(&state.current_agent_state);
+    let is_barge_in_blocked: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        matches!(
+            *lock_unpoisoned(&current_state_for_block),
+            AgentState::AwaitingConfirmation | AgentState::Acting | AgentState::Verifying
+        )
+    });
+
+    let app_for_ev = app.clone();
+    let tts_cancel = Arc::clone(&state.tts_cancel);
+    let turn_cancel = Arc::clone(&state.turn_cancel);
+    let current_state_ev = Arc::clone(&state.current_agent_state);
+    let stt = Arc::clone(&state.stt);
+    let last_voice_timing = Arc::clone(&state.last_voice_timing);
+    let turn_running = Arc::clone(&state.turn_running);
+
+    let on_event: Arc<dyn Fn(HandsFreeEvent) + Send + Sync> = Arc::new(move |ev| match ev {
+        HandsFreeEvent::SpeechStarted { barge_in } => {
+            if barge_in {
+                let st = *lock_unpoisoned(&current_state_ev);
+                if matches!(
+                    st,
+                    AgentState::AwaitingConfirmation | AgentState::Acting | AgentState::Verifying
+                ) {
+                    return;
+                }
+                cancel_tts(&turn_cancel);
+                cancel_tts(&tts_cancel);
+                let _ = app_for_ev.emit("voice:barge_in", ());
+            }
+            *lock_unpoisoned(&current_state_ev) = AgentState::Listening;
+            let _ = app_for_ev.emit("agent:state", AgentState::Listening);
+        }
+        HandsFreeEvent::UtteranceReady { wav_bytes, eot_at } => {
+            let stt_clone = Arc::clone(&stt);
+            let app_clone = app_for_ev.clone();
+            let timing_clone = Arc::clone(&last_voice_timing);
+            let turn_running_clone = Arc::clone(&turn_running);
+            let state_clone = Arc::clone(&current_state_ev);
+            tauri::async_runtime::spawn(async move {
+                let Some(app_state) = app_clone.try_state::<AppState>() else {
+                    return;
+                };
+                let cur_lang = lock_unpoisoned(&app_state.settings).language;
+                let stt_start = Instant::now();
+                let transcript = match stt_clone.transcribe(wav_bytes, cur_lang).await {
+                    Ok(t) => t,
+                    Err(err) => {
+                        let _ = app_clone.emit("agent:error", format_voice_error(&err, cur_lang));
+                        *lock_unpoisoned(&state_clone) = AgentState::Idle;
+                        let _ = app_clone.emit("agent:state", AgentState::Idle);
+                        return;
+                    }
+                };
+                let stt_ms = stt_start.elapsed().as_millis() as u64;
+                let trimmed = transcript.trim().to_string();
+                if trimmed.is_empty() {
+                    *lock_unpoisoned(&state_clone) = AgentState::Idle;
+                    let _ = app_clone.emit("agent:state", AgentState::Idle);
+                    return;
+                }
+
+                let _ = app_clone.emit("voice:transcript", trimmed.clone());
+                *lock_unpoisoned(&timing_clone) = Some((eot_at, stt_ms));
+
+                // Esperar brevemente si el turno anterior aún se está cerrando tras un barge-in.
+                for _ in 0..20 {
+                    if !turn_running_clone.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+
+                if let Err(err_msg) =
+                    spawn_agent_turn_with_mode(trimmed, &app_clone, &app_state, Some("hands_free"))
+                {
+                    let _ = app_clone.emit("agent:error", err_msg);
+                }
+            });
+        }
+        HandsFreeEvent::Error(msg) => {
+            let _ = app_for_ev.emit("agent:error", msg);
+            let _ = app_for_ev.emit("voice:hands_free_state", false);
+        }
+    });
+
+    state
+        .hands_free
+        .start(
+            config,
+            HandsFreeCallbacks {
+                is_assistant_speaking,
+                is_barge_in_blocked,
+                on_event,
+            },
+        )
+        .map_err(|err| format_voice_error(&err, lang))?;
+
+    let _ = app.emit("voice:hands_free_state", true);
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn get_voice_diagnostics(state: State<'_, AppState>) -> VoiceDiagnostics {
+    let (whisper_backend, whisper_model) = state.stt.diagnostics();
+    VoiceDiagnostics {
+        hands_free_active: state.hands_free.is_active(),
+        whisper_backend,
+        whisper_model,
+        vad_ready: true,
+    }
+}
+
+#[tauri::command]
 pub fn stop_agent(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     emergency_stop(
         &app,
         &state.orchestrator,
         &state.tts_cancel,
         &state.turn_cancel,
+        &state.hands_free,
         &state.control_border_active,
         &state.highlight_active,
     );
@@ -460,15 +622,18 @@ pub(crate) fn emergency_stop(
     orchestrator: &AgentOrchestrator,
     tts_cancel: &Mutex<CancellationToken>,
     turn_cancel: &Mutex<CancellationToken>,
+    hands_free: &HandsFreeController,
     control_border_active: &AtomicBool,
     highlight_active: &AtomicBool,
 ) {
+    hands_free.stop();
     orchestrator.abort();
     cancel_tts(turn_cancel);
     cancel_tts(tts_cancel);
     control_border_active.store(false, Ordering::SeqCst);
     highlight_active.store(false, Ordering::SeqCst);
     hide_overlay(app);
+    let _ = app.emit("voice:hands_free_state", false);
     let _ = app.emit("overlay:control_border", false);
     let _ = app.emit("overlay:clear", ());
     let _ = app.emit("agent:state", AgentState::Aborted);
@@ -489,6 +654,15 @@ fn replace_tts_token(tts_cancel: &Mutex<CancellationToken>) -> CancellationToken
 }
 
 fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(), String> {
+    spawn_agent_turn_with_mode(text, app, state, None)
+}
+
+fn spawn_agent_turn_with_mode(
+    text: String,
+    app: &AppHandle,
+    state: &AppState,
+    turn_mode_override: Option<&str>,
+) -> Result<(), String> {
     let settings = lock_unpoisoned(&state.settings).clone();
     let lang = settings.language;
 
@@ -511,10 +685,11 @@ fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(
     let voice_timing = lock_unpoisoned(&state.last_voice_timing)
         .take()
         .filter(|(t_eot, _)| t_eot.elapsed() < Duration::from_secs(5));
-    let (t_eot, turn_mode) = match voice_timing {
+    let (t_eot, default_mode) = match voice_timing {
         Some((ts, _)) => (ts, "ptt"),
         None => (Instant::now(), "text"),
     };
+    let turn_mode = turn_mode_override.unwrap_or(default_mode);
     let metrics = TurnLatencyTracker::new(turn_mode, &model_id, t_eot);
     if let Some((_, stt_ms)) = voice_timing {
         metrics.set_stt_ms(stt_ms);
@@ -529,6 +704,7 @@ fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(
     let tts_cancel_for_emit = Arc::clone(&state.tts_cancel);
     let control_border_active = Arc::clone(&state.control_border_active);
     let highlight_active = Arc::clone(&state.highlight_active);
+    let current_agent_state = Arc::clone(&state.current_agent_state);
     let voice_id = settings.voice_id;
     let mode = settings.mode;
     let speed = settings.mouse_speed;
@@ -543,10 +719,12 @@ fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(
     let tts_metrics = Arc::clone(&metrics);
     let tts_app_handle = app.clone();
     let spoke_started_for_cb = Arc::clone(&spoke_started);
+    let current_state_for_tts = Arc::clone(&current_agent_state);
     let tts_task = tauri::async_runtime::spawn(async move {
         let on_first_audio: Box<dyn FnOnce() + Send> = Box::new(move || {
             spoke_started_for_cb.store(true, Ordering::SeqCst);
             tts_metrics.record_first_audio();
+            *lock_unpoisoned(&current_state_for_tts) = AgentState::Speaking;
             let _ = tts_app_handle.emit("agent:state", AgentState::Speaking);
         });
         if let Err(err) = tts_engine_stream
@@ -559,9 +737,11 @@ fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(
 
     let emit_speech_tx = speech_tx.clone();
     let terminal_state_for_emit = Arc::clone(&last_terminal_state);
+    let current_state_for_emit = Arc::clone(&current_agent_state);
     let emit: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(move |event| match event {
         AgentEvent::StateChanged(agent_state) => {
             *lock_unpoisoned(&terminal_state_for_emit) = agent_state;
+            *lock_unpoisoned(&current_state_for_emit) = agent_state;
             let _ = app_handle.emit("agent:state", agent_state);
         }
         AgentEvent::AssistantTextDelta(delta) => {
@@ -648,6 +828,7 @@ fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(
     let metrics_for_log = Arc::clone(&metrics);
     let app_for_finish = app.clone();
     let final_state_ref = Arc::clone(&last_terminal_state);
+    let current_state_for_finish = Arc::clone(&state.current_agent_state);
     let opts = TurnOptions {
         cancel: turn_token.clone(),
         speech_tx: Some(speech_tx),
@@ -667,6 +848,7 @@ fn spawn_agent_turn(text: String, app: &AppHandle, state: &AppState) -> Result<(
             && matches!(final_state, AgentState::Idle | AgentState::Speaking)
             && !turn_token.is_cancelled()
         {
+            *lock_unpoisoned(&current_state_for_finish) = AgentState::Idle;
             let _ = app_for_finish.emit("agent:state", AgentState::Idle);
         }
 

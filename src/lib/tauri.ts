@@ -5,6 +5,8 @@ export type Language = "es" | "en";
 export type CompanionMode = "guide" | "auto";
 export type MouseSpeed = "slow" | "normal" | "fast";
 export type ReasoningMode = "auto" | "none" | "low" | "high";
+export type VoiceMode = "pushToTalk" | "handsFree";
+export type EchoGuardMode = "standard" | "speakerSafe";
 
 export interface AppSettings {
   language: Language;
@@ -15,6 +17,17 @@ export interface AppSettings {
   hotkey: string;
   voiceId: string;
   onboardingComplete: boolean;
+  voiceMode?: VoiceMode;
+  vadSilenceMs?: number;
+  bargeInEnabled?: boolean;
+  echoGuardMode?: EchoGuardMode;
+}
+
+export interface VoiceDiagnostics {
+  handsFreeActive: boolean;
+  whisperBackend: string;
+  whisperModel: string | null;
+  vadReady: boolean;
 }
 
 export interface VisionModelInfo {
@@ -140,6 +153,14 @@ export function stopVoiceInput(): Promise<string> {
   return invoke<string>("stop_voice_input");
 }
 
+export function setHandsFreeActive(active: boolean): Promise<boolean> {
+  return invoke<boolean>("set_hands_free_active", { active });
+}
+
+export function getVoiceDiagnostics(): Promise<VoiceDiagnostics> {
+  return invoke<VoiceDiagnostics>("get_voice_diagnostics");
+}
+
 export function sendTextMessage(text: string): Promise<void> {
   return invoke<void>("send_text_message", { text });
 }
@@ -180,6 +201,14 @@ export function onAgentState(cb: (state: AgentState) => void): Promise<UnlistenF
 
 export function onAgentTextDelta(cb: (delta: string) => void): Promise<UnlistenFn> {
   return listen<string>("agent:text_delta", (event) => cb(event.payload));
+}
+
+export function onVoiceTranscript(cb: (text: string) => void): Promise<UnlistenFn> {
+  return listen<string>("voice:transcript", (event) => cb(event.payload));
+}
+
+export function onHandsFreeState(cb: (active: boolean) => void): Promise<UnlistenFn> {
+  return listen<boolean>("voice:hands_free_state", (event) => cb(event.payload));
 }
 
 export function onAgentMessage(

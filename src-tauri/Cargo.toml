@@ -28,6 +28,7 @@ sha2 = "0.10"
 hex = "0.4"
 cpal = "0.15"
 rodio = { version = "0.20", default-features = false }
+voice_activity_detector = "0.2.1"
 xcap = { version = "0.10", features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 windows = { version = "0.62", features = [

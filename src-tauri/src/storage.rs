@@ -40,6 +40,30 @@ pub enum ReasoningMode {
     High,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum VoiceMode {
+    #[default]
+    PushToTalk,
+    HandsFree,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum EchoGuardMode {
+    #[default]
+    Standard,
+    SpeakerSafe,
+}
+
+fn default_vad_silence_ms() -> u32 {
+    600
+}
+
+fn default_barge_in_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -51,6 +75,12 @@ pub struct AppSettings {
     pub hotkey: String,
     pub voice_id: String,
     pub onboarding_complete: bool,
+    pub voice_mode: VoiceMode,
+    #[serde(default = "default_vad_silence_ms")]
+    pub vad_silence_ms: u32,
+    #[serde(default = "default_barge_in_enabled")]
+    pub barge_in_enabled: bool,
+    pub echo_guard_mode: EchoGuardMode,
 }
 
 impl Default for AppSettings {
@@ -64,6 +94,10 @@ impl Default for AppSettings {
             hotkey: "Ctrl+Shift+Space".into(),
             voice_id: "es_ES-davefx-medium".into(),
             onboarding_complete: false,
+            voice_mode: VoiceMode::PushToTalk,
+            vad_silence_ms: default_vad_silence_ms(),
+            barge_in_enabled: default_barge_in_enabled(),
+            echo_guard_mode: EchoGuardMode::Standard,
         }
     }
 }
@@ -201,6 +235,10 @@ mod tests {
         assert_eq!(defaults.hotkey, "Ctrl+Shift+Space");
         assert_eq!(defaults.voice_id, "es_ES-davefx-medium");
         assert!(!defaults.onboarding_complete);
+        assert_eq!(defaults.voice_mode, VoiceMode::PushToTalk);
+        assert_eq!(defaults.vad_silence_ms, 600);
+        assert!(defaults.barge_in_enabled);
+        assert_eq!(defaults.echo_guard_mode, EchoGuardMode::Standard);
 
         let updated = AppSettings {
             language: Language::En,
@@ -211,6 +249,10 @@ mod tests {
             hotkey: "Ctrl+Alt+Space".into(),
             voice_id: "en_US-lessac-medium".into(),
             onboarding_complete: true,
+            voice_mode: VoiceMode::HandsFree,
+            vad_silence_ms: 900,
+            barge_in_enabled: false,
+            echo_guard_mode: EchoGuardMode::SpeakerSafe,
         };
         store.save(&updated).unwrap();
         assert_eq!(store.load(), updated);

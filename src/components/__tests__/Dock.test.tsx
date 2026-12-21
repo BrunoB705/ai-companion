@@ -212,4 +212,46 @@ describe("Dock", () => {
 
     expect(await screen.findByText("Hola mundo completo.")).toBeInTheDocument();
   });
+
+  it("toggles hands-free mode and displays incoming voice transcripts", async () => {
+    invokeMock.mockImplementation((cmd: string, args?: { active?: boolean }) => {
+      if (cmd === "set_hands_free_active") {
+        return Promise.resolve(Boolean(args?.active));
+      }
+      return Promise.resolve(undefined);
+    });
+
+    render(
+      <Dock
+        settings={baseSettings}
+        usage={sampleUsage}
+        onModeChange={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    const toggleBtn = await screen.findByRole("button", { name: "Manos libres" });
+    fireEvent.click(toggleBtn);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("set_hands_free_active", { active: true });
+    });
+    expect(await screen.findByRole("button", { name: "Manos libres activo" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    act(() => {
+      eventListeners.get("voice:transcript")?.({ payload: "Abrime Chrome" });
+    });
+    expect(await screen.findByText("Abrime Chrome")).toBeInTheDocument();
+
+    act(() => {
+      eventListeners.get("voice:hands_free_state")?.({ payload: false });
+    });
+    expect(await screen.findByRole("button", { name: "Manos libres" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+  });
 });

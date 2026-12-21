@@ -26,6 +26,14 @@ pub const WHISPER_BASE_SPEC: VoiceAssetSpec = VoiceAssetSpec {
     filename: "ggml-base.bin",
 };
 
+/// Modelo Whisper multilingüe `small-q5_1` (ggml cuantizado), fijado a commit y SHA-256 verificados.
+pub const WHISPER_SMALL_Q5_1_SPEC: VoiceAssetSpec = VoiceAssetSpec {
+    id: "whisper-small-q5-1",
+    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin",
+    sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+    filename: "ggml-small-q5_1.bin",
+};
+
 /// Voz Piper español de España (`es_ES-davefx-medium.onnx`), fijada a commit y SHA-256 verificados.
 pub const PIPER_ES_ES_MODEL: VoiceAssetSpec = VoiceAssetSpec {
     id: "piper-es-es-model",
@@ -98,7 +106,9 @@ impl VoiceModelManager {
     pub fn status(&self) -> VoicePackStatus {
         let has = |name: &str| self.models_dir.join(name).is_file();
         VoicePackStatus {
-            whisper_ready: has(WHISPER_BASE_SPEC.filename),
+            whisper_ready: has(WHISPER_SMALL_Q5_1_SPEC.filename)
+                || has("ggml-small.bin")
+                || has(WHISPER_BASE_SPEC.filename),
             piper_es_ready: has(PIPER_ES_ES_MODEL.filename) && has(PIPER_ES_ES_CONFIG.filename),
             piper_en_ready: has(PIPER_EN_US_MODEL.filename) && has(PIPER_EN_US_CONFIG.filename),
         }
@@ -337,6 +347,7 @@ mod tests {
     fn all_builtin_voice_specs_have_pinned_urls_and_valid_sha256() {
         let specs = [
             WHISPER_BASE_SPEC,
+            WHISPER_SMALL_Q5_1_SPEC,
             PIPER_ES_ES_MODEL,
             PIPER_ES_ES_CONFIG,
             PIPER_EN_US_MODEL,

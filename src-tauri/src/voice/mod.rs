@@ -1,9 +1,11 @@
 pub mod chunker;
+pub mod hands_free;
 pub mod metrics;
 pub mod models;
 pub mod recorder;
 pub mod stt_whisper;
 pub mod tts_piper;
+pub mod vad;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,17 +18,22 @@ use tokio_util::sync::CancellationToken;
 use crate::storage::Language;
 
 pub use chunker::{clean_for_speech, SentenceChunker};
+pub use hands_free::{HandsFreeCallbacks, HandsFreeConfig, HandsFreeController, HandsFreeEvent};
 pub use metrics::{
     compute_summary, read_jsonl, LatencyPercentiles, LatencySummary, TurnLatencyRecord,
     TurnLatencyTracker,
 };
 pub use models::{
     VoiceAssetSpec, VoiceModelManager, PIPER_EN_US_CONFIG, PIPER_EN_US_MODEL, PIPER_ES_ES_CONFIG,
-    PIPER_ES_ES_MODEL, WHISPER_BASE_SPEC,
+    PIPER_ES_ES_MODEL, WHISPER_BASE_SPEC, WHISPER_SMALL_Q5_1_SPEC,
 };
-pub use recorder::{encode_wav_16k_mono, AudioRecorder};
+pub use recorder::{
+    encode_wav_16k_mono, f32_to_i16_samples, AudioRecorder, ContinuousAudioStream,
+    StreamingResampler, VAD_FRAME_SAMPLES,
+};
 pub use stt_whisper::WhisperSidecarStt;
 pub use tts_piper::PiperSidecarTts;
+pub use vad::{SileroVad, SpeechSegmenter, SpeechSegmenterConfig, VadEngine, VadSegmentEvent};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +62,11 @@ pub enum VoiceError {
 #[async_trait]
 pub trait SttEngine: Send + Sync {
     async fn transcribe(&self, wav_bytes: Vec<u8>, lang: Language) -> Result<String, VoiceError>;
+
+    /// Devuelve `(backend_activo, modelo_activo)` para diagnóstico.
+    fn diagnostics(&self) -> (String, Option<String>) {
+        ("cpu".into(), None)
+    }
 }
 
 #[async_trait]

@@ -72,6 +72,8 @@ export interface TranslationDict {
     };
     micStart: string;
     micStop: string;
+    handsFreeOn: string;
+    handsFreeOff: string;
     inputPlaceholder: string;
     inputLabel: string;
     sendBtn: string;
@@ -122,6 +124,11 @@ export interface TranslationDict {
     voiceEnglish: string;
     voiceDownloadBtn: string;
     voiceDownloading: string;
+    bargeInLabel: string;
+    echoGuardLabel: string;
+    echoGuardStandard: string;
+    echoGuardSpeakerSafe: string;
+    vadSilenceLabel: string;
     apiKeyTitle: string;
     apiKeyPlaceholder: string;
     apiKeySaveBtn: string;
@@ -222,6 +229,8 @@ export const es: TranslationDict = {
     },
     micStart: "Hablar",
     micStop: "Detener voz",
+    handsFreeOn: "Manos libres activo",
+    handsFreeOff: "Manos libres",
     inputPlaceholder: "¿En qué te ayudo hoy?",
     inputLabel: "Escribe tu pregunta o pedido",
     sendBtn: "Enviar",
@@ -275,6 +284,11 @@ export const es: TranslationDict = {
     voiceEnglish: "Voz en inglés",
     voiceDownloadBtn: "Descargar paquete de voz",
     voiceDownloading: "Descargando...",
+    bargeInLabel: "Permitir interrumpir hablando (barge-in)",
+    echoGuardLabel: "Protección anti-eco",
+    echoGuardStandard: "Estándar (auriculares)",
+    echoGuardSpeakerSafe: "Seguro para parlantes",
+    vadSilenceLabel: "Silencio para fin de turno",
     apiKeyTitle: "Actualizar clave de OpenCode Go",
     apiKeyPlaceholder: "Escribe una nueva clave",
     apiKeySaveBtn: "Guardar clave",

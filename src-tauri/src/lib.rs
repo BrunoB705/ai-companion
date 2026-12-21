@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::agent::AgentOrchestrator;
+use crate::agent::{AgentOrchestrator, AgentState};
 use crate::commands::{emergency_stop, parse_hotkey_str, AppState, UnconfiguredProvider, DEFAULT_HOTKEY};
 use crate::input::{AbortMonitor, Win32InputController};
 use crate::provider::opencode_go::OpenCodeGoProvider;
@@ -34,7 +34,8 @@ use crate::storage::{KeyringSecretStore, Language, SecretStore, SettingsStore};
 use crate::vision::capture::ActiveMonitorCapture;
 use crate::vision::uia::WindowsUiaReader;
 use crate::voice::{
-    AudioRecorder, PiperSidecarTts, TtsEngine, VoiceModelManager, WhisperSidecarStt,
+    AudioRecorder, HandsFreeController, PiperSidecarTts, TtsEngine, VoiceModelManager,
+    WhisperSidecarStt,
 };
 
 struct EscapeHookContext {
@@ -91,11 +92,13 @@ pub fn run() {
     let models_dir = VoiceModelManager::default_dir();
     let voice_models = Arc::new(VoiceModelManager::new(models_dir.clone()));
     let recorder = Arc::new(AudioRecorder::new());
+    let hands_free = Arc::new(HandsFreeController::new());
     let stt = Arc::new(WhisperSidecarStt::new(models_dir.clone(), None));
     let tts = Arc::new(PiperSidecarTts::new(models_dir, None));
     let tts_for_warmup = Arc::clone(&tts);
     let tts_cancel = Arc::new(Mutex::new(CancellationToken::new()));
     let turn_cancel = Arc::new(Mutex::new(CancellationToken::new()));
+    let current_agent_state = Arc::new(Mutex::new(AgentState::Idle));
     let last_voice_timing = Arc::new(Mutex::new(None));
     let control_border_active = Arc::new(AtomicBool::new(false));
     let highlight_active = Arc::new(AtomicBool::new(false));
@@ -109,11 +112,13 @@ pub fn run() {
         orchestrator: Arc::clone(&orchestrator),
         abort_monitor: Arc::clone(&abort_monitor),
         recorder,
+        hands_free: Arc::clone(&hands_free),
         voice_models,
         stt,
         tts,
         tts_cancel: Arc::clone(&tts_cancel),
         turn_cancel: Arc::clone(&turn_cancel),
+        current_agent_state,
         last_voice_timing,
         control_border_active: Arc::clone(&control_border_active),
         highlight_active: Arc::clone(&highlight_active),
@@ -139,6 +144,8 @@ pub fn run() {
             commands::get_usage,
             commands::start_voice_input,
             commands::stop_voice_input,
+            commands::set_hands_free_active,
+            commands::get_voice_diagnostics,
             commands::send_text_message,
             commands::advance_guide_step,
             commands::respond_confirmation,
@@ -178,6 +185,7 @@ pub fn run() {
                 Arc::clone(&orchestrator),
                 Arc::clone(&tts_cancel),
                 Arc::clone(&turn_cancel),
+                Arc::clone(&hands_free),
                 Arc::clone(&control_border_active),
                 Arc::clone(&highlight_active),
             );
@@ -254,6 +262,7 @@ fn start_escape_hook(
     orchestrator: Arc<AgentOrchestrator>,
     tts_cancel: Arc<Mutex<CancellationToken>>,
     turn_cancel: Arc<Mutex<CancellationToken>>,
+    hands_free: Arc<HandsFreeController>,
     control_border_active: Arc<AtomicBool>,
     highlight_active: Arc<AtomicBool>,
 ) {
@@ -278,6 +287,7 @@ fn start_escape_hook(
                 &orchestrator,
                 &tts_cancel,
                 &turn_cancel,
+                &hands_free,
                 &control_border_active,
                 &highlight_active,
             );
