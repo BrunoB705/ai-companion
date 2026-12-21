@@ -153,7 +153,7 @@ impl AgentOrchestrator {
         let mut turn_messages = lock_unpoisoned(&self.history).clone();
 
         emit(AgentEvent::StateChanged(AgentState::Capturing));
-        let mut observation = match self.capture_and_prepare() {
+        let mut observation = match self.capture_and_prepare().await {
             Ok(obs) => obs,
             Err(err_msg) => {
                 emit(AgentEvent::Error(capture_error_message(lang, &err_msg)));
@@ -229,10 +229,21 @@ impl AgentOrchestrator {
                 return;
             }
 
-            let mut did_execute_input = false;
+            let mut took_action = false;
             let mut tool_results = Vec::new();
 
             for call in &response.tool_calls {
+                if took_action {
+                    tool_results.push(tool_result_msg(
+                        &call.id,
+                        json!({
+                            "ok": false,
+                            "skipped": "screen changed; re-observing first"
+                        }),
+                    ));
+                    continue;
+                }
+
                 match call.name.as_str() {
                     "highlight_and_explain" => {
                         let message = extract_string_arg(&call.arguments, "message")
@@ -439,13 +450,16 @@ impl AgentOrchestrator {
                         }
 
                         emit(AgentEvent::StateChanged(AgentState::Acting));
-                        let exec_result = self.input.execute(
-                            &action,
-                            &observation.snapshot.elements,
-                            &observation.screen.monitor,
-                            speed,
-                            &self.abort,
-                        );
+                        let input = Arc::clone(&self.input);
+                        let action_to_run = action.clone();
+                        let elements = observation.snapshot.elements.clone();
+                        let monitor = observation.screen.monitor;
+                        let abort = Arc::clone(&self.abort);
+                        let exec_result = tokio::task::spawn_blocking(move || {
+                            input.execute(&action_to_run, &elements, &monitor, speed, &abort)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(InputError::Win32(e.to_string())));
 
                         match exec_result {
                             Ok(()) => {
@@ -454,7 +468,7 @@ impl AgentOrchestrator {
                                     return;
                                 }
                                 autonomous_steps_in_batch += 1;
-                                did_execute_input = true;
+                                took_action = true;
                                 tool_results.push(tool_result_msg(&call.id, json!({ "ok": true })));
                             }
                             Err(InputError::Aborted) => {
@@ -484,13 +498,13 @@ impl AgentOrchestrator {
 
             turn_messages.extend(tool_results);
 
-            if did_execute_input {
+            if took_action {
                 if self.abort.is_aborted() {
                     emit_abort(&emit);
                     return;
                 }
                 emit(AgentEvent::StateChanged(AgentState::Verifying));
-                observation = match self.capture_and_prepare() {
+                observation = match self.capture_and_prepare().await {
                     Ok(obs) => obs,
                     Err(err_msg) => {
                         emit(AgentEvent::Error(capture_error_message(lang, &err_msg)));
@@ -512,32 +526,39 @@ impl AgentOrchestrator {
         }
     }
 
-    fn capture_and_prepare(&self) -> Result<PreparedObservation, String> {
-        let screen = self
-            .screen
-            .capture_active_monitor()
-            .map_err(|e| e.to_string())?;
-        let snapshot = self
-            .uia
-            .read_foreground_window(self.exclude_pid, &screen.monitor)
-            .map_err(|e| e.to_string())?;
+    async fn capture_and_prepare(&self) -> Result<PreparedObservation, String> {
+        let screen_capture = Arc::clone(&self.screen);
+        let uia_reader = Arc::clone(&self.uia);
+        let exclude_pid = self.exclude_pid;
 
-        let image_bytes = if !snapshot.elements.is_empty() {
-            render_set_of_mark(&screen.jpeg_bytes, &snapshot.elements, &screen.monitor)
-                .unwrap_or_else(|_| screen.jpeg_bytes.clone())
-        } else {
-            screen.jpeg_bytes.clone()
-        };
+        tokio::task::spawn_blocking(move || {
+            let screen = screen_capture
+                .capture_active_monitor()
+                .map_err(|e| e.to_string())?;
+            let snapshot = uia_reader
+                .read_foreground_window(exclude_pid, &screen.monitor)
+                .map_err(|e| e.to_string())?;
 
-        let image_base64 = encode_base64(&image_bytes);
-        let ui_context = format_ui_elements_context(&snapshot.elements, &snapshot.window_title);
+            let image_bytes = if !snapshot.elements.is_empty() {
+                render_set_of_mark(&screen.jpeg_bytes, &snapshot.elements, &screen.monitor)
+                    .unwrap_or_else(|_| screen.jpeg_bytes.clone())
+            } else {
+                screen.jpeg_bytes.clone()
+            };
 
-        Ok(PreparedObservation {
-            screen,
-            snapshot,
-            image_base64,
-            ui_context,
+            let image_base64 = encode_base64(&image_bytes);
+            let ui_context =
+                format_ui_elements_context(&snapshot.elements, &snapshot.window_title);
+
+            Ok(PreparedObservation {
+                screen,
+                snapshot,
+                image_base64,
+                ui_context,
+            })
         })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     async fn await_confirmation(
@@ -1465,5 +1486,94 @@ mod tests {
         assert!(captured
             .iter()
             .any(|e| matches!(e, AgentEvent::StateChanged(AgentState::Aborted))));
+    }
+
+    #[tokio::test]
+    async fn multi_tool_call_executes_only_first_action_before_recapture() {
+        let el1 = test_element(1, "Primero", "Button", false);
+        let el2 = test_element(2, "Segundo", "Button", false);
+        let llm = Arc::new(MockLlm::with_responses(vec![
+            TurnResponse {
+                text: None,
+                tool_calls: vec![
+                    ToolCall {
+                        id: "call_1".into(),
+                        name: "click".into(),
+                        arguments: json!({ "element_id": 1 }),
+                    },
+                    ToolCall {
+                        id: "call_2".into(),
+                        name: "click".into(),
+                        arguments: json!({ "element_id": 2 }),
+                    },
+                ],
+            },
+            TurnResponse {
+                text: None,
+                tool_calls: vec![ToolCall {
+                    id: "call_finish".into(),
+                    name: "finish".into(),
+                    arguments: json!({ "message": "Listo." }),
+                }],
+            },
+        ]));
+        let screen = Arc::new(MockScreen::new());
+        let uia = Arc::new(MockUia::new(UiSnapshot {
+            window_title: "Ventana".into(),
+            is_elevated: false,
+            elements: vec![el1, el2],
+        }));
+        let input = Arc::new(MockInput::new());
+        let abort = Arc::new(AbortMonitor::new());
+        let orch = AgentOrchestrator::new(
+            llm.clone(),
+            screen.clone(),
+            uia,
+            input.clone(),
+            abort,
+            999,
+        );
+
+        let (_events, emit) = event_collector();
+        orch.run_turn(
+            "Pulsa primero y luego revisa".into(),
+            CompanionMode::Auto,
+            Language::Es,
+            "deepseek-v4.1-flash".into(),
+            MouseSpeed::Normal,
+            emit,
+        )
+        .await;
+
+        let executed = input.executed();
+        assert_eq!(executed.len(), 1);
+        assert!(matches!(
+            executed[0],
+            InputAction::ClickElement { element_id: 1, .. }
+        ));
+        assert!(screen.count() >= 2, "expected verify re-capture after first action");
+
+        let reqs = llm.requests();
+        assert_eq!(reqs.len(), 2);
+        let tool_msgs: Vec<&ChatMessage> = reqs[1]
+            .messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .collect();
+        assert_eq!(tool_msgs.len(), 2);
+        assert_eq!(tool_msgs[0].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(tool_msgs[1].tool_call_id.as_deref(), Some("call_2"));
+
+        let res1 = match &tool_msgs[0].content {
+            Some(MessageContent::Text(s)) => s.as_str(),
+            _ => "",
+        };
+        let res2 = match &tool_msgs[1].content {
+            Some(MessageContent::Text(s)) => s.as_str(),
+            _ => "",
+        };
+        assert!(res1.contains("\"ok\":true"));
+        assert!(res2.contains("\"ok\":false"));
+        assert!(res2.contains("skipped"));
     }
 }
