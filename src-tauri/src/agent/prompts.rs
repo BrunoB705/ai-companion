@@ -38,6 +38,9 @@ pub fn system_prompt(mode: CompanionMode, lang: Language) -> String {
              Solo incluye `done_message` en `open_app` si abrir la app completa TODO el pedido; si \
              hay pasos siguientes (ej. buscar algo dentro de la app), omite `done_message` para \
              seguir operando.\n\
+             Para buscar en YouTube o Google o abrir una página web, usa directamente \
+             `search_youtube`, `search_web` u `open_url` en un solo paso en vez de hacer clics \
+             ciegos en el navegador.\n\
              Si un clic ya completa por completo el pedido del usuario, incluye `done_message` para \
              responder al instante sin una verificación extra.\n\
              Usa preferentemente el `element_id` de la lista numerada de elementos visibles (incluye la ventana activa y la barra de tareas). Si no hay un `element_id`, usa `bbox_norm` con coordenadas normalizadas de 0.0 a 1.0 relativas a la imagen (nunca píxeles arbitrarios).\n\
@@ -60,6 +63,8 @@ pub fn system_prompt(mode: CompanionMode, lang: Language) -> String {
              Only set `done_message` on `open_app` if opening the app finishes the ENTIRE request; \
              if more steps follow (e.g. searching inside the app), omit `done_message` so you \
              keep going.\n\
+             To search YouTube or Google or open a web page, call `search_youtube`, `search_web`, \
+             or `open_url` directly in one step instead of clicking through browser UI.\n\
              If a single click completes the user's entire request, include `done_message` to \
              finish immediately without an extra verification round-trip.\n\
              Prefer `element_id` from the numbered list of visible UI elements (includes the active window and taskbar). If no `element_id` matches, use `bbox_norm` with normalized 0.0 to 1.0 coordinates relative to the screenshot (never arbitrary pixel values).\n\

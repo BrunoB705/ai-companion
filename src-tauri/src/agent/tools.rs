@@ -10,6 +10,9 @@ pub fn tools_for_mode(mode: CompanionMode) -> Vec<ToolDefinition> {
     if mode == CompanionMode::Auto {
         tools.extend([
             open_app_tool(),
+            open_url_tool(),
+            search_youtube_tool(),
+            search_web_tool(),
             click_tool(),
             type_text_tool(),
             press_keys_tool(),
@@ -246,6 +249,64 @@ fn open_app_tool() -> ToolDefinition {
                 }
             },
             "required": ["app"]
+        }),
+    }
+}
+
+fn open_url_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "open_url".into(),
+        description: "Open an http/https URL directly in the default browser in one step."
+            .into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Full http:// or https:// URL"
+                },
+                "done_message": {
+                    "type": "string",
+                    "description": "Optional friendly reply if opening this URL completes the request"
+                }
+            },
+            "required": ["url"]
+        }),
+    }
+}
+
+fn search_youtube_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "search_youtube".into(),
+        description: "Open YouTube search results for a query directly in one step (much faster and more reliable than clicking Chrome UI)."
+            .into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query for YouTube"
+                }
+            },
+            "required": ["query"]
+        }),
+    }
+}
+
+fn search_web_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "search_web".into(),
+        description: "Open Google web search results for a query directly in one step."
+            .into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query for Google"
+                }
+            },
+            "required": ["query"]
         }),
     }
 }

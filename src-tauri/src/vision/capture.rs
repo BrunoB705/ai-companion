@@ -7,8 +7,8 @@ use xcap::Monitor;
 
 use crate::vision::{CapturedScreen, MonitorGeometry, ScreenCapture, VisionError};
 
-const MAX_CAPTURE_WIDTH: u32 = 1280;
-const JPEG_QUALITY: u8 = 72;
+const MAX_CAPTURE_WIDTH: u32 = 1024;
+const JPEG_QUALITY: u8 = 60;
 
 pub struct ActiveMonitorCapture;
 
@@ -52,7 +52,7 @@ impl ScreenCapture for ActiveMonitorCapture {
         };
 
         let (image_width, image_height) = rgb.dimensions();
-        let mut jpeg_bytes = Vec::new();
+        let mut jpeg_bytes = Vec::with_capacity(64 * 1024);
         let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_bytes, JPEG_QUALITY);
         encoder
             .encode_image(&rgb)

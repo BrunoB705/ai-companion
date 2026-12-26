@@ -1,3 +1,4 @@
+pub mod fast_path;
 pub mod prompts;
 pub mod tools;
 
@@ -22,6 +23,9 @@ use crate::vision::{
 };
 use crate::voice::{SentenceChunker, TurnLatencyTracker};
 
+pub use fast_path::{
+    google_search_url, match_fast_action, open_url_safely, youtube_search_url, FastAction,
+};
 pub use prompts::{format_ui_elements_context, system_prompt};
 pub use tools::{parse_input_action, resolve_allowed_app, tools_for_mode, AllowedAppTarget};
 
@@ -210,6 +214,51 @@ impl AgentOrchestrator {
                 emit_abort(&emit);
             }
             return;
+        }
+
+        // Fast-path local en modo Auto: ejecuta comandos determinísticos en < 50 ms sin captura ni LLM.
+        if mode == CompanionMode::Auto {
+            if let Some(fast) = match_fast_action(&user_text, lang) {
+                let (ok, message) = match fast {
+                    FastAction::OpenApp {
+                        target,
+                        display_name,
+                    } => {
+                        let launcher = Arc::clone(&self.app_launcher);
+                        let res = tokio::task::spawn_blocking(move || launcher(target))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                        let msg = match lang {
+                            Language::Es => format!("Listo, abriendo {display_name}."),
+                            Language::En => format!("Done, opening {display_name}."),
+                        };
+                        (res.is_ok(), msg)
+                    }
+                    FastAction::OpenUrl { url, message } => {
+                        let res = tokio::task::spawn_blocking(move || open_url_safely(&url))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                        (res.is_ok(), message)
+                    }
+                };
+                if ok {
+                    if let Some(ref w) = self.context_watcher {
+                        w.invalidate();
+                    }
+                    if let Some(ref m) = opts.metrics {
+                        m.record_context(0, true);
+                    }
+                    emit(AgentEvent::AssistantMessage {
+                        text: message.clone(),
+                        speech: Some(message.clone()),
+                    });
+                    emit(AgentEvent::ClearOverlay);
+                    emit(AgentEvent::ControlBorder(false));
+                    emit(AgentEvent::StateChanged(AgentState::Idle));
+                    self.record_text_turn(&user_text, &message);
+                    return;
+                }
+            }
         }
 
         let provider = Arc::clone(&*lock_unpoisoned(&self.provider));
@@ -541,6 +590,79 @@ impl AgentOrchestrator {
                             emit(AgentEvent::StateChanged(AgentState::Idle));
                             self.record_text_turn(&user_text, &cancelled);
                             return;
+                        }
+                    }
+                    "open_url" | "search_youtube" | "search_web" => {
+                        if mode == CompanionMode::Guide {
+                            emit(AgentEvent::Error(guide_mode_blocked_message(lang)));
+                            emit(AgentEvent::ControlBorder(false));
+                            emit(AgentEvent::ClearOverlay);
+                            emit(AgentEvent::StateChanged(AgentState::Idle));
+                            return;
+                        }
+                        let (url, default_msg) = match call.name.as_str() {
+                            "search_youtube" => {
+                                let q = extract_string_arg(&call.arguments, "query")
+                                    .unwrap_or_default();
+                                let msg = match lang {
+                                    Language::Es => format!("Buscando «{q}» en YouTube."),
+                                    Language::En => format!("Searching YouTube for \"{q}\"."),
+                                };
+                                (youtube_search_url(&q), msg)
+                            }
+                            "search_web" => {
+                                let q = extract_string_arg(&call.arguments, "query")
+                                    .unwrap_or_default();
+                                let msg = match lang {
+                                    Language::Es => format!("Buscando «{q}» en Google."),
+                                    Language::En => format!("Searching Google for \"{q}\"."),
+                                };
+                                (google_search_url(&q), msg)
+                            }
+                            _ => {
+                                let raw =
+                                    extract_string_arg(&call.arguments, "url").unwrap_or_default();
+                                let msg = match lang {
+                                    Language::Es => "Listo, abriendo el enlace.".into(),
+                                    Language::En => "Done, opening the link.".into(),
+                                };
+                                (raw, msg)
+                            }
+                        };
+
+                        let open_res = tokio::task::spawn_blocking(move || open_url_safely(&url))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                        match open_res {
+                            Ok(()) => {
+                                if let Some(ref w) = self.context_watcher {
+                                    w.invalidate();
+                                }
+                                let msg = extract_string_arg(&call.arguments, "done_message")
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(default_msg);
+                                emit(AgentEvent::AssistantMessage {
+                                    text: msg.clone(),
+                                    speech: if spoke_via_stream {
+                                        None
+                                    } else {
+                                        Some(msg.clone())
+                                    },
+                                });
+                                emit(AgentEvent::ClearOverlay);
+                                emit(AgentEvent::ControlBorder(false));
+                                emit(AgentEvent::StateChanged(AgentState::Idle));
+                                self.record_text_turn(&user_text, &msg);
+                                return;
+                            }
+                            Err(err) => {
+                                consecutive_failures += 1;
+                                tool_results.push(tool_result_msg(
+                                    &call.id,
+                                    json!({ "ok": false, "error": err }),
+                                ));
+                                continue;
+                            }
                         }
                     }
                     "open_app" => {
@@ -2577,7 +2699,7 @@ mod tests {
 
         let (events, emit) = event_collector();
         orch.run_turn(
-            "Abrime Chrome y busca un video en YouTube".into(),
+            "Abrime Chrome y entrá a mi panel interno".into(),
             CompanionMode::Auto,
             Language::Es,
             "deepseek-v4.1-flash".into(),
