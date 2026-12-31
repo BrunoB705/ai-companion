@@ -7,6 +7,7 @@ use thiserror::Error;
 
 const KEYRING_SERVICE: &str = "ai-companion-win";
 const KEYRING_USER: &str = "opencode_go_api_key";
+const KEYRING_DEEPGRAM_USER: &str = "deepgram_api_key";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -116,6 +117,16 @@ pub trait SecretStore: Send + Sync {
     fn get_api_key(&self) -> Result<Option<String>, StorageError>;
     fn set_api_key(&self, key: &str) -> Result<(), StorageError>;
     fn delete_api_key(&self) -> Result<(), StorageError>;
+
+    fn get_deepgram_api_key(&self) -> Result<Option<String>, StorageError> {
+        Ok(None)
+    }
+    fn set_deepgram_api_key(&self, _key: &str) -> Result<(), StorageError> {
+        Ok(())
+    }
+    fn delete_deepgram_api_key(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -128,6 +139,11 @@ impl KeyringSecretStore {
 
     fn entry() -> Result<keyring::Entry, StorageError> {
         keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
+            .map_err(|err| StorageError::Keyring(err.to_string()))
+    }
+
+    fn deepgram_entry() -> Result<keyring::Entry, StorageError> {
+        keyring::Entry::new(KEYRING_SERVICE, KEYRING_DEEPGRAM_USER)
             .map_err(|err| StorageError::Keyring(err.to_string()))
     }
 }
@@ -149,6 +165,27 @@ impl SecretStore for KeyringSecretStore {
 
     fn delete_api_key(&self) -> Result<(), StorageError> {
         match Self::entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(StorageError::Keyring(err.to_string())),
+        }
+    }
+
+    fn get_deepgram_api_key(&self) -> Result<Option<String>, StorageError> {
+        match Self::deepgram_entry()?.get_password() {
+            Ok(secret) => Ok(Some(secret)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(StorageError::Keyring(err.to_string())),
+        }
+    }
+
+    fn set_deepgram_api_key(&self, key: &str) -> Result<(), StorageError> {
+        Self::deepgram_entry()?
+            .set_password(key)
+            .map_err(|err| StorageError::Keyring(err.to_string()))
+    }
+
+    fn delete_deepgram_api_key(&self) -> Result<(), StorageError> {
+        match Self::deepgram_entry()?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(err) => Err(StorageError::Keyring(err.to_string())),
         }

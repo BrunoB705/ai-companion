@@ -22,7 +22,7 @@ use crate::provider::{
 use crate::storage::{AppSettings, Language, SecretStore, SettingsStore};
 use crate::vision::{MonitorGeometry, Rect};
 use crate::voice::{
-    compute_summary, read_jsonl, AudioRecorder, HandsFreeCallbacks, HandsFreeConfig,
+    compute_summary, read_jsonl, AudioRecorder, DeepgramStt, HandsFreeCallbacks, HandsFreeConfig,
     HandsFreeController, HandsFreeEvent, LatencySummary, SttEngine, TtsEngine,
     TurnLatencyTracker, VoiceError, VoiceModelManager, VoicePackStatus, PIPER_EN_US_CONFIG,
     PIPER_EN_US_MODEL, PIPER_ES_ES_CONFIG, PIPER_ES_ES_MODEL, WHISPER_BASE_SPEC,
@@ -114,6 +114,7 @@ pub struct AppState {
     pub recorder: Arc<AudioRecorder>,
     pub hands_free: Arc<HandsFreeController>,
     pub voice_models: Arc<VoiceModelManager>,
+    pub deepgram_stt: Arc<DeepgramStt>,
     pub stt: Arc<dyn SttEngine>,
     pub tts: Arc<dyn TtsEngine>,
     pub tts_cancel: Arc<Mutex<CancellationToken>>,
@@ -553,6 +554,32 @@ pub fn get_voice_diagnostics(state: State<'_, AppState>) -> VoiceDiagnostics {
         whisper_model,
         vad_ready: true,
     }
+}
+
+#[tauri::command]
+pub fn has_deepgram_api_key(state: State<'_, AppState>) -> bool {
+    state.deepgram_stt.has_api_key()
+}
+
+#[tauri::command]
+pub fn save_deepgram_api_key(api_key: String, state: State<'_, AppState>) -> Result<bool, String> {
+    let lang = lock_unpoisoned(&state.settings).language;
+    let trimmed = api_key.trim().to_string();
+    if trimmed.is_empty() {
+        state
+            .secret_store
+            .delete_deepgram_api_key()
+            .map_err(|_| format_storage_error(lang))?;
+        state.deepgram_stt.set_api_key(None);
+        return Ok(false);
+    }
+
+    state
+        .secret_store
+        .set_deepgram_api_key(&trimmed)
+        .map_err(|_| format_storage_error(lang))?;
+    state.deepgram_stt.set_api_key(Some(trimmed));
+    Ok(true)
 }
 
 #[tauri::command]

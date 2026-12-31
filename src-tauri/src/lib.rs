@@ -35,8 +35,8 @@ use crate::vision::capture::ActiveMonitorCapture;
 use crate::vision::uia::WindowsUiaReader;
 use crate::vision::ScreenContextWatcher;
 use crate::voice::{
-    AudioRecorder, HandsFreeController, HybridStt, PiperSidecarTts, SttEngine, TtsEngine,
-    VoiceModelManager, WhisperSidecarStt, DEFAULT_CLOUD_STT_MODEL,
+    AudioRecorder, DeepgramStt, HandsFreeController, HybridStt, PiperSidecarTts, SttEngine,
+    TtsEngine, VoiceModelManager, WhisperSidecarStt,
 };
 
 struct EscapeHookContext {
@@ -103,6 +103,8 @@ pub fn run() {
         .with_context_watcher(context_watcher),
     );
 
+    let initial_deepgram_key = secret_store.get_deepgram_api_key().ok().flatten();
+    let deepgram_stt = Arc::new(DeepgramStt::new(initial_deepgram_key));
     let provider_slot: Arc<RwLock<Option<Arc<dyn LlmProvider>>>> =
         Arc::new(RwLock::new(initial_provider));
     let models_dir = VoiceModelManager::default_dir();
@@ -110,11 +112,7 @@ pub fn run() {
     let recorder = Arc::new(AudioRecorder::new());
     let hands_free = Arc::new(HandsFreeController::new());
     let local_stt: Arc<dyn SttEngine> = Arc::new(WhisperSidecarStt::new(models_dir.clone(), None));
-    let stt: Arc<dyn SttEngine> = Arc::new(HybridStt::new(
-        Arc::clone(&provider_slot),
-        local_stt,
-        DEFAULT_CLOUD_STT_MODEL,
-    ));
+    let stt: Arc<dyn SttEngine> = Arc::new(HybridStt::new(Arc::clone(&deepgram_stt), local_stt));
     let tts = Arc::new(PiperSidecarTts::new(models_dir, None));
     let tts_for_warmup = Arc::clone(&tts);
     let tts_cancel = Arc::new(Mutex::new(CancellationToken::new()));
@@ -135,6 +133,7 @@ pub fn run() {
         recorder,
         hands_free: Arc::clone(&hands_free),
         voice_models,
+        deepgram_stt,
         stt,
         tts,
         tts_cancel: Arc::clone(&tts_cancel),
@@ -167,6 +166,8 @@ pub fn run() {
             commands::stop_voice_input,
             commands::set_hands_free_active,
             commands::get_voice_diagnostics,
+            commands::has_deepgram_api_key,
+            commands::save_deepgram_api_key,
             commands::send_text_message,
             commands::advance_guide_step,
             commands::respond_confirmation,

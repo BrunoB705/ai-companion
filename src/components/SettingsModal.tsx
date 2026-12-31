@@ -5,8 +5,10 @@ import {
   downloadVoicePack,
   getUsage,
   getVoicePackStatus,
+  hasDeepgramApiKey,
   listModels,
   onVoiceDownloadProgress,
+  saveDeepgramApiKey,
   saveSettings,
   validateAndSaveApiKey,
   type AppSettings,
@@ -64,6 +66,11 @@ export function SettingsModal({
   const [updatingKey, setUpdatingKey] = useState(false);
   const [keyNotice, setKeyNotice] = useState<string | null>(null);
 
+  const [deepgramConfigured, setDeepgramConfigured] = useState(false);
+  const [deepgramKey, setDeepgramKey] = useState("");
+  const [savingDeepgram, setSavingDeepgram] = useState(false);
+  const [deepgramNotice, setDeepgramNotice] = useState<string | null>(null);
+
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -94,6 +101,7 @@ export function SettingsModal({
     setErrorMessage(null);
     setSavedNotice(null);
     setKeyNotice(null);
+    setDeepgramNotice(null);
 
     let cancelled = false;
 
@@ -116,6 +124,12 @@ export function SettingsModal({
     void getVoicePackStatus()
       .then((status) => {
         if (!cancelled) setVoiceStatus(status);
+      })
+      .catch(() => {});
+
+    void hasDeepgramApiKey()
+      .then((configured) => {
+        if (!cancelled) setDeepgramConfigured(Boolean(configured));
       })
       .catch(() => {});
 
@@ -216,6 +230,26 @@ export function SettingsModal({
       setErrorMessage(toFriendlyError(err, language));
     } finally {
       setUpdatingKey(false);
+    }
+  }
+
+  async function handleSaveDeepgramKey(clear = false) {
+    const value = clear ? "" : deepgramKey.trim();
+    if (!clear && !value) return;
+    setErrorMessage(null);
+    setDeepgramNotice(null);
+    setSavingDeepgram(true);
+    try {
+      const configured = await saveDeepgramApiKey(value);
+      setDeepgramConfigured(configured);
+      setDeepgramKey("");
+      setDeepgramNotice(
+        configured ? dict.settings.deepgramSaved : dict.settings.deepgramCleared,
+      );
+    } catch (err) {
+      setErrorMessage(toFriendlyError(err, language));
+    } finally {
+      setSavingDeepgram(false);
     }
   }
 
@@ -593,6 +627,59 @@ export function SettingsModal({
           {keyNotice && (
             <p className="rounded-lg bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-900">
               {keyNotice}
+            </p>
+          )}
+        </section>
+
+        {/* Optional Deepgram STT key */}
+        <section className="space-y-2 border-t border-stone-200 pt-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-bold text-stone-900">
+              {dict.settings.deepgramTitle}
+            </h3>
+            <span
+              className={`text-xs font-semibold ${
+                deepgramConfigured ? "text-emerald-700" : "text-stone-500"
+              }`}
+            >
+              {deepgramConfigured
+                ? dict.settings.deepgramConfigured
+                : dict.settings.deepgramNotConfigured}
+            </span>
+          </div>
+          <p className="text-xs text-stone-600">{dict.settings.deepgramHint}</p>
+          <div className="flex gap-2">
+            <input
+              id="settings-deepgram-key"
+              type="password"
+              value={deepgramKey}
+              onChange={(e) => setDeepgramKey(e.target.value)}
+              placeholder={dict.settings.deepgramPlaceholder}
+              autoComplete="off"
+              className="min-h-10 min-w-0 flex-1 rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900 focus:border-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+            />
+            <button
+              type="button"
+              onClick={() => void handleSaveDeepgramKey(false)}
+              disabled={savingDeepgram || !deepgramKey.trim()}
+              className="min-h-10 shrink-0 rounded-xl bg-stone-900 px-3.5 text-sm font-semibold text-white hover:bg-stone-800 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-stone-700"
+            >
+              {dict.settings.deepgramSaveBtn}
+            </button>
+            {deepgramConfigured && (
+              <button
+                type="button"
+                onClick={() => void handleSaveDeepgramKey(true)}
+                disabled={savingDeepgram}
+                className="min-h-10 shrink-0 rounded-xl border border-stone-300 bg-white px-3 text-sm font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50"
+              >
+                {dict.settings.deepgramClearBtn}
+              </button>
+            )}
+          </div>
+          {deepgramNotice && (
+            <p className="rounded-lg bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-900">
+              {deepgramNotice}
             </p>
           )}
         </section>

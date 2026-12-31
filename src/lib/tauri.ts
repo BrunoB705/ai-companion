@@ -161,6 +161,14 @@ export function getVoiceDiagnostics(): Promise<VoiceDiagnostics> {
   return invoke<VoiceDiagnostics>("get_voice_diagnostics");
 }
 
+export function hasDeepgramApiKey(): Promise<boolean> {
+  return invoke<boolean>("has_deepgram_api_key");
+}
+
+export function saveDeepgramApiKey(apiKey: string): Promise<boolean> {
+  return invoke<boolean>("save_deepgram_api_key", { apiKey });
+}
+
 export function sendTextMessage(text: string): Promise<void> {
   return invoke<void>("send_text_message", { text });
 }

@@ -134,6 +134,15 @@ export interface TranslationDict {
     apiKeySaveBtn: string;
     apiKeySaving: string;
     apiKeyUpdated: string;
+    deepgramTitle: string;
+    deepgramHint: string;
+    deepgramConfigured: string;
+    deepgramNotConfigured: string;
+    deepgramPlaceholder: string;
+    deepgramSaveBtn: string;
+    deepgramClearBtn: string;
+    deepgramSaved: string;
+    deepgramCleared: string;
     saveBtn: string;
     saving: string;
     savedNotice: string;
@@ -294,6 +303,16 @@ export const es: TranslationDict = {
     apiKeySaveBtn: "Guardar clave",
     apiKeySaving: "Validando...",
     apiKeyUpdated: "Tu clave se actualizó correctamente.",
+    deepgramTitle: "Deepgram Nova-3 (voz rápida opcional)",
+    deepgramHint:
+      "Si agregas una clave de Deepgram ($200 gratis en console.deepgram.com), tu voz se transcribe en ~200 ms con fallback automático a Whisper local.",
+    deepgramConfigured: "Activa (Nova-3)",
+    deepgramNotConfigured: "Sin clave (usando Whisper local)",
+    deepgramPlaceholder: "Pega aquí tu clave de Deepgram",
+    deepgramSaveBtn: "Guardar",
+    deepgramClearBtn: "Quitar",
+    deepgramSaved: "Clave de Deepgram guardada.",
+    deepgramCleared: "Clave de Deepgram eliminada (usando Whisper local).",
     saveBtn: "Guardar cambios",
     saving: "Guardando...",
     savedNotice: "Cambios guardados.",

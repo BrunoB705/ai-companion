@@ -1,36 +1,32 @@
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
 
-use crate::provider::LlmProvider;
 use crate::storage::Language;
 
+use super::stt_deepgram::{DeepgramStt, DEEPGRAM_MODEL};
 use super::{SttEngine, VoiceError};
 
-pub const DEFAULT_CLOUD_STT_MODEL: &str = "mimo-v2.6-flash";
-
-/// Motor STT híbrido: intenta transcribir en OpenCode Go con `mimo-v2.6-flash`
-/// y, ante cualquier fallo (sin red, modelo deshabilitado, cuota agotada),
-/// hace fallback automático al motor Whisper local.
+/// Motor STT híbrido: usa Deepgram `nova-3` cuando hay una clave configurada
+/// y hace fallback automático a Whisper local si no hay clave, no hay red o falla la API.
 pub struct HybridStt {
-    provider: Arc<RwLock<Option<Arc<dyn LlmProvider>>>>,
+    deepgram: Arc<DeepgramStt>,
     fallback: Arc<dyn SttEngine>,
-    cloud_model_id: String,
     last_backend: Mutex<String>,
 }
 
 impl HybridStt {
-    pub fn new(
-        provider: Arc<RwLock<Option<Arc<dyn LlmProvider>>>>,
-        fallback: Arc<dyn SttEngine>,
-        cloud_model_id: impl Into<String>,
-    ) -> Self {
+    pub fn new(deepgram: Arc<DeepgramStt>, fallback: Arc<dyn SttEngine>) -> Self {
+        let initial = if deepgram.has_api_key() {
+            format!("deepgram:{DEEPGRAM_MODEL}")
+        } else {
+            "local:cpu".into()
+        };
         Self {
-            provider,
+            deepgram,
             fallback,
-            cloud_model_id: cloud_model_id.into(),
-            last_backend: Mutex::new("cloud-ready".into()),
+            last_backend: Mutex::new(initial),
         }
     }
 }
@@ -38,32 +34,22 @@ impl HybridStt {
 #[async_trait]
 impl SttEngine for HybridStt {
     async fn transcribe(&self, wav_bytes: Vec<u8>, lang: Language) -> Result<String, VoiceError> {
-        let maybe_provider = self
-            .provider
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(Arc::clone);
-
-        if let Some(provider) = maybe_provider {
-            let t0 = Instant::now();
-            match provider
-                .transcribe_audio(&wav_bytes, lang, &self.cloud_model_id)
-                .await
-            {
+        let t0 = Instant::now();
+        if let Some(res) = self.deepgram.transcribe_if_configured(&wav_bytes, lang).await {
+            match res {
                 Ok(text) => {
                     eprintln!(
-                        "[perf] stt={}ms mode=cloud model={}",
+                        "[perf] stt={}ms mode=deepgram model={}",
                         t0.elapsed().as_millis(),
-                        self.cloud_model_id
+                        DEEPGRAM_MODEL
                     );
                     if let Ok(mut b) = self.last_backend.lock() {
-                        *b = format!("opencode:{}", self.cloud_model_id);
+                        *b = format!("deepgram:{DEEPGRAM_MODEL}");
                     }
                     return Ok(text);
                 }
                 Err(err) => {
-                    eprintln!("[perf] cloud stt ({}) fallback a whisper local: {err}", self.cloud_model_id);
+                    eprintln!("[perf] deepgram fallback a whisper local: {err}");
                 }
             }
         }
@@ -79,52 +65,28 @@ impl SttEngine for HybridStt {
     }
 
     fn diagnostics(&self) -> (String, Option<String>) {
-        let backend = self
-            .last_backend
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| "cloud-ready".into());
-        if backend.starts_with("opencode:") {
-            (backend, Some(self.cloud_model_id.clone()))
-        } else {
-            let (_, local_model) = self.fallback.diagnostics();
-            (backend, local_model.or_else(|| Some(self.cloud_model_id.clone())))
+        if self.deepgram.has_api_key() {
+            let backend = self
+                .last_backend
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| format!("deepgram:{DEEPGRAM_MODEL}"));
+            if backend.starts_with("deepgram:") {
+                return (backend, Some(DEEPGRAM_MODEL.to_string()));
+            }
         }
+        let (local_backend, local_model) = self.fallback.diagnostics();
+        (format!("local:{local_backend}"), local_model)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{
-        ProviderError, TurnRequest, TurnResponse, UsageSnapshot, VisionModelInfo,
-    };
+    use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct StubProvider {
-        result: Result<String, ProviderError>,
-    }
-
-    #[async_trait]
-    impl LlmProvider for StubProvider {
-        async fn list_vision_models(&self) -> Result<Vec<VisionModelInfo>, ProviderError> {
-            Ok(vec![])
-        }
-        async fn get_usage(&self) -> Result<UsageSnapshot, ProviderError> {
-            Err(ProviderError::Unexpected("unused".into()))
-        }
-        async fn complete_turn(&self, _req: TurnRequest) -> Result<TurnResponse, ProviderError> {
-            Err(ProviderError::Unexpected("unused".into()))
-        }
-        async fn transcribe_audio(
-            &self,
-            _wav_bytes: &[u8],
-            _lang: Language,
-            _model_id: &str,
-        ) -> Result<String, ProviderError> {
-            self.result.clone()
-        }
-    }
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     struct CountingLocalStt {
         calls: AtomicUsize,
@@ -139,30 +101,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uses_cloud_when_available_and_falls_back_to_local_on_error() {
+    async fn uses_deepgram_when_configured_and_falls_back_to_local_on_error_or_missing_key() {
+        let server = MockServer::start().await;
         let local = Arc::new(CountingLocalStt {
             calls: AtomicUsize::new(0),
         });
-        let ok_provider: Arc<dyn LlmProvider> = Arc::new(StubProvider {
-            result: Ok("hola desde mimo".into()),
-        });
-        let slot = Arc::new(RwLock::new(Some(ok_provider)));
-        let hybrid = HybridStt::new(Arc::clone(&slot), Arc::clone(&local) as _, DEFAULT_CLOUD_STT_MODEL);
+        let deepgram = Arc::new(DeepgramStt::with_base_url(None, server.uri()));
+        let hybrid = HybridStt::new(Arc::clone(&deepgram), Arc::clone(&local) as _);
 
-        let text = hybrid.transcribe(vec![0u8; 64], Language::Es).await.unwrap();
-        assert_eq!(text, "hola desde mimo");
-        assert_eq!(local.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(hybrid.diagnostics().0, "opencode:mimo-v2.6-flash");
-
-        // Error en nube -> fallback automático a local.
-        let err_provider: Arc<dyn LlmProvider> = Arc::new(StubProvider {
-            result: Err(ProviderError::Network("offline".into())),
-        });
-        *slot.write().unwrap() = Some(err_provider);
-
-        let fallback_text = hybrid.transcribe(vec![0u8; 64], Language::Es).await.unwrap();
-        assert_eq!(fallback_text, "transcripcion local");
+        // Sin clave -> va directo a local.
+        let t0 = hybrid.transcribe(vec![1u8; 64], Language::Es).await.unwrap();
+        assert_eq!(t0, "transcripcion local");
         assert_eq!(local.calls.load(Ordering::SeqCst), 1);
-        assert!(hybrid.diagnostics().0.starts_with("local:"));
+
+        // Con clave válida -> usa Deepgram y no llama a local.
+        Mock::given(method("POST"))
+            .and(path("/v1/listen"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": {
+                    "channels": [{
+                        "alternatives": [{ "transcript": "hola desde deepgram" }]
+                    }]
+                }
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        deepgram.set_api_key(Some("dg-valid".into()));
+        let t1 = hybrid.transcribe(vec![1u8; 64], Language::Es).await.unwrap();
+        assert_eq!(t1, "hola desde deepgram");
+        assert_eq!(local.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hybrid.diagnostics().0, "deepgram:nova-3");
+
+        // Error 500 en Deepgram -> fallback automático a local.
+        Mock::given(method("POST"))
+            .and(path("/v1/listen"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let t2 = hybrid.transcribe(vec![1u8; 64], Language::Es).await.unwrap();
+        assert_eq!(t2, "transcripcion local");
+        assert_eq!(local.calls.load(Ordering::SeqCst), 2);
     }
 }
