@@ -13,6 +13,169 @@ pub enum FastAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvatarVoiceCommand {
+    Show,
+    Hide,
+    SetAlwaysOnTop(bool),
+    SetLocked(bool),
+    SetSitMode(bool),
+}
+
+/// Detecta comandos vocales directos para controlar el avatar físico en < 1 ms
+/// (sin captura de pantalla ni llamada al LLM).
+pub fn match_avatar_voice_command(raw_text: &str) -> Option<AvatarVoiceCommand> {
+    let norm = normalize(raw_text);
+    if norm.is_empty() {
+        return None;
+    }
+
+    // 1. Dejar de superponerse (always_on_top = false)
+    let unpin_phrases = [
+        "no te superpongas",
+        "deja de superponerte",
+        "no te pongas encima",
+        "no quedes encima",
+        "no estes encima",
+        "sali de encima",
+        "sal de encima",
+        "quita la superposicion",
+        "sacar superposicion",
+        "saca la superposicion",
+        "desactiva siempre encima",
+        "no superponer",
+        "no superponer el avatar",
+        "no superpongas el avatar",
+        "don't stay on top",
+        "dont stay on top",
+        "stop staying on top",
+        "unpin avatar",
+        "unpin yourself",
+        "disable always on top",
+    ];
+    if unpin_phrases.iter().any(|p| norm.contains(p)) {
+        return Some(AvatarVoiceCommand::SetAlwaysOnTop(false));
+    }
+
+    // 2. Superponerse (always_on_top = true)
+    let pin_phrases = [
+        "superponete",
+        "superponte",
+        "ponete encima",
+        "ponte encima",
+        "quedate encima",
+        "quedate siempre encima",
+        "siempre encima",
+        "activa siempre encima",
+        "superponer el avatar",
+        "stay on top",
+        "pin avatar",
+        "pin yourself",
+        "enable always on top",
+    ];
+    if pin_phrases.iter().any(|p| norm.contains(p)) {
+        return Some(AvatarVoiceCommand::SetAlwaysOnTop(true));
+    }
+
+    // 3. Ocultar avatar (enabled = false)
+    let hide_phrases = [
+        "oculta el avatar",
+        "ocultar el avatar",
+        "ocultar avatar",
+        "ocultate",
+        "ocultate por favor",
+        "escondete",
+        "esconde el avatar",
+        "desactiva el avatar",
+        "quita el avatar",
+        "saca el avatar",
+        "sali de la pantalla",
+        "sal de la pantalla",
+        "hide avatar",
+        "hide the avatar",
+        "hide yourself",
+        "disable avatar",
+    ];
+    if hide_phrases.iter().any(|p| norm.contains(p)) {
+        return Some(AvatarVoiceCommand::Hide);
+    }
+
+    // 4. Mostrar avatar (enabled = true)
+    let show_phrases = [
+        "mostra el avatar",
+        "muestra el avatar",
+        "mostrar el avatar",
+        "mostrar avatar",
+        "activa el avatar",
+        "aparece",
+        "volve a pantalla",
+        "vuelve a pantalla",
+        "volve a la pantalla",
+        "show avatar",
+        "show the avatar",
+        "show yourself",
+        "enable avatar",
+    ];
+    if show_phrases.iter().any(|p| norm.contains(p)) {
+        return Some(AvatarVoiceCommand::Show);
+    }
+
+    // 5. Desbloquear posición (locked = false) — evaluar antes que "bloquea"
+    let unlock_phrases = [
+        "desbloquea el avatar",
+        "desbloquear el avatar",
+        "desbloquear avatar",
+        "desbloqueate",
+        "unlock avatar",
+        "unlock the avatar",
+    ];
+    if unlock_phrases.iter().any(|p| norm.contains(p)) {
+        return Some(AvatarVoiceCommand::SetLocked(false));
+    }
+
+    // 6. Bloquear posición / click-through (locked = true)
+    let lock_phrases = [
+        "bloquea el avatar",
+        "bloquear el avatar",
+        "bloquear avatar",
+        "bloqueate",
+        "lock avatar",
+        "lock the avatar",
+    ];
+    if lock_phrases.iter().any(|p| norm.contains(p)) {
+        return Some(AvatarVoiceCommand::SetLocked(true));
+    }
+
+    // 7. Quedarse sentada (sit_mode = true)
+    let sit_phrases = [
+        "sentate",
+        "sientate",
+        "quedate sentada",
+        "quedate sentado",
+        "stay seated",
+        "sit down",
+        "take a seat",
+    ];
+    if sit_phrases.iter().any(|p| norm.contains(p)) {
+        return Some(AvatarVoiceCommand::SetSitMode(true));
+    }
+
+    // 8. Ponerse de pie (sit_mode = false)
+    let stand_phrases = [
+        "parate",
+        "levantate",
+        "ponete de pie",
+        "ponte de pie",
+        "stand up",
+        "get up",
+    ];
+    if stand_phrases.iter().any(|p| norm.contains(p)) {
+        return Some(AvatarVoiceCommand::SetSitMode(false));
+    }
+
+    None
+}
+
 /// Porcentaje-codifica un texto para query strings de URL (sin dependencias externas).
 pub fn url_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 16);
@@ -330,6 +493,63 @@ mod tests {
             Some(FastAction::OpenUrl { url, .. }) if url == "https://www.youtube.com/"
         ));
         assert!(match_fast_action("Abrime Chrome y mandale un correo a Juan", Language::Es).is_none());
+    }
+
+    #[test]
+    fn matches_avatar_voice_commands_in_spanish_and_english() {
+        assert_eq!(
+            match_avatar_voice_command("Por favor no te superpongas que voy a jugar"),
+            Some(AvatarVoiceCommand::SetAlwaysOnTop(false))
+        );
+        assert_eq!(
+            match_avatar_voice_command("Superponete de nuevo"),
+            Some(AvatarVoiceCommand::SetAlwaysOnTop(true))
+        );
+        assert_eq!(
+            match_avatar_voice_command("Ocultá el avatar"),
+            Some(AvatarVoiceCommand::Hide)
+        );
+        assert_eq!(
+            match_avatar_voice_command("Mostrá el avatar"),
+            Some(AvatarVoiceCommand::Show)
+        );
+        assert_eq!(
+            match_avatar_voice_command("Desbloqueá el avatar"),
+            Some(AvatarVoiceCommand::SetLocked(false))
+        );
+        assert_eq!(
+            match_avatar_voice_command("Bloqueá el avatar"),
+            Some(AvatarVoiceCommand::SetLocked(true))
+        );
+        assert_eq!(
+            match_avatar_voice_command("Don't stay on top"),
+            Some(AvatarVoiceCommand::SetAlwaysOnTop(false))
+        );
+        assert_eq!(
+            match_avatar_voice_command("Hide avatar please"),
+            Some(AvatarVoiceCommand::Hide)
+        );
+        assert_eq!(
+            match_avatar_voice_command("Quédate sentada por favor"),
+            Some(AvatarVoiceCommand::SetSitMode(true))
+        );
+        assert_eq!(
+            match_avatar_voice_command("Siéntate"),
+            Some(AvatarVoiceCommand::SetSitMode(true))
+        );
+        assert_eq!(
+            match_avatar_voice_command("Sit down"),
+            Some(AvatarVoiceCommand::SetSitMode(true))
+        );
+        assert_eq!(
+            match_avatar_voice_command("Levántate"),
+            Some(AvatarVoiceCommand::SetSitMode(false))
+        );
+        assert_eq!(
+            match_avatar_voice_command("Stand up"),
+            Some(AvatarVoiceCommand::SetSitMode(false))
+        );
+        assert_eq!(match_avatar_voice_command("¿Qué hora es?"), None);
     }
 
     #[test]

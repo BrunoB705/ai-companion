@@ -8,6 +8,7 @@ pub mod stt_hybrid;
 pub mod stt_whisper;
 pub mod tts_piper;
 pub mod vad;
+pub mod wakeword;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,18 +27,20 @@ pub use metrics::{
     TurnLatencyTracker,
 };
 pub use models::{
-    VoiceAssetSpec, VoiceModelManager, PIPER_EN_US_CONFIG, PIPER_EN_US_MODEL, PIPER_ES_ES_CONFIG,
-    PIPER_ES_ES_MODEL, WHISPER_BASE_SPEC, WHISPER_SMALL_Q5_1_SPEC,
+    VoiceAssetSpec, VoiceModelManager, OWW_EMBEDDING_SPEC, OWW_HEY_JARVIS_SPEC, OWW_MELSPEC_SPEC,
+    PIPER_EN_US_CONFIG, PIPER_EN_US_MODEL, PIPER_ES_ES_CONFIG, PIPER_ES_ES_MODEL,
+    WHISPER_BASE_SPEC, WHISPER_SMALL_Q5_1_SPEC,
 };
 pub use recorder::{
     encode_wav_16k_mono, f32_to_i16_samples, AudioRecorder, ContinuousAudioStream,
     StreamingResampler, VAD_FRAME_SAMPLES,
 };
-pub use stt_deepgram::{DeepgramStt, DEEPGRAM_MODEL};
+pub use stt_deepgram::{DeepgramStreamSession, DeepgramStt, DEEPGRAM_MODEL};
 pub use stt_hybrid::HybridStt;
 pub use stt_whisper::WhisperSidecarStt;
 pub use tts_piper::PiperSidecarTts;
 pub use vad::{SileroVad, SpeechSegmenter, SpeechSegmenterConfig, VadEngine, VadSegmentEvent};
+pub use wakeword::{OpenWakeWordDetector, WakeGateState, WakeWordDetector, WakeWordGate};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

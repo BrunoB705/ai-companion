@@ -82,6 +82,31 @@ pub const PIPER_ES_MX_CONFIG: VoiceAssetSpec = VoiceAssetSpec {
     filename: "es_MX-ald-medium.onnx.json",
 };
 
+/// openWakeWord v0.5.1 — extractor Mel-spectrogram ONNX (~1.06 MB).
+pub const OWW_MELSPEC_SPEC: VoiceAssetSpec = VoiceAssetSpec {
+    id: "oww-melspectrogram",
+    url: "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/melspectrogram.onnx",
+    sha256: "ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f",
+    filename: "melspectrogram.onnx",
+};
+
+/// openWakeWord v0.5.1 — modelo de embeddings ONNX (~1.30 MB).
+pub const OWW_EMBEDDING_SPEC: VoiceAssetSpec = VoiceAssetSpec {
+    id: "oww-embedding",
+    url: "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/embedding_model.onnx",
+    sha256: "70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f",
+    filename: "embedding_model.onnx",
+};
+
+/// openWakeWord v0.5.1 — modelo preentrenado por defecto `hey_jarvis_v0.1.onnx` (~1.24 MB).
+/// Si el usuario coloca un `hey_companion.onnx` personalizado en `models/wakeword/`, se prioriza automáticamente.
+pub const OWW_HEY_JARVIS_SPEC: VoiceAssetSpec = VoiceAssetSpec {
+    id: "oww-hey-jarvis",
+    url: "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/hey_jarvis_v0.1.onnx",
+    sha256: "94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb",
+    filename: "hey_jarvis_v0.1.onnx",
+};
+
 pub struct VoiceModelManager {
     models_dir: PathBuf,
 }
@@ -101,6 +126,30 @@ impl VoiceModelManager {
 
     pub fn models_dir(&self) -> &Path {
         &self.models_dir
+    }
+
+    pub fn wakeword_dir(&self) -> PathBuf {
+        self.models_dir.join("wakeword")
+    }
+
+    pub fn active_wakeword_model(&self) -> Option<PathBuf> {
+        let dir = self.wakeword_dir();
+        let custom = dir.join("hey_companion.onnx");
+        if custom.is_file() {
+            return Some(custom);
+        }
+        let default_kw = dir.join(OWW_HEY_JARVIS_SPEC.filename);
+        if default_kw.is_file() {
+            return Some(default_kw);
+        }
+        None
+    }
+
+    pub fn wakeword_ready(&self) -> bool {
+        let dir = self.wakeword_dir();
+        dir.join(OWW_MELSPEC_SPEC.filename).is_file()
+            && dir.join(OWW_EMBEDDING_SPEC.filename).is_file()
+            && self.active_wakeword_model().is_some()
     }
 
     pub fn status(&self) -> VoicePackStatus {
@@ -354,6 +403,9 @@ mod tests {
             PIPER_EN_US_CONFIG,
             PIPER_ES_MX_MODEL,
             PIPER_ES_MX_CONFIG,
+            OWW_MELSPEC_SPEC,
+            OWW_EMBEDDING_SPEC,
+            OWW_HEY_JARVIS_SPEC,
         ];
         for spec in specs {
             assert!(

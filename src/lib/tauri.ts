@@ -7,6 +7,54 @@ export type MouseSpeed = "slow" | "normal" | "fast";
 export type ReasoningMode = "auto" | "none" | "low" | "high";
 export type VoiceMode = "pushToTalk" | "handsFree";
 export type EchoGuardMode = "standard" | "speakerSafe";
+export type AvatarMode = "rig2d" | "image" | "vrm";
+export type AvatarAssetSlot = "idle" | "talking" | "blink" | "thinking" | "vrm";
+
+export interface AvatarImageSlots {
+  idle: string | null;
+  talking: string | null;
+  blink: string | null;
+  thinking: string | null;
+}
+
+export interface AvatarSettings {
+  enabled: boolean;
+  mode: AvatarMode;
+  sizePx: number;
+  positionX: number | null;
+  positionY: number | null;
+  alwaysOnTop: boolean;
+  locked: boolean;
+  bounceEnabled: boolean;
+  talkThreshold: number;
+  vrmSpringBones: boolean;
+  vrmSitMode?: boolean;
+  vrmRotationDeg?: number;
+  imageSlots: AvatarImageSlots;
+  vrmFile: string | null;
+}
+
+export const DEFAULT_AVATAR_SETTINGS: AvatarSettings = {
+  enabled: true,
+  mode: "rig2d",
+  sizePx: 220,
+  positionX: null,
+  positionY: null,
+  alwaysOnTop: true,
+  locked: false,
+  bounceEnabled: true,
+  talkThreshold: 0.08,
+  vrmSpringBones: false,
+  vrmSitMode: false,
+  vrmRotationDeg: 0,
+  imageSlots: {
+    idle: null,
+    talking: null,
+    blink: null,
+    thinking: null,
+  },
+  vrmFile: null,
+};
 
 export interface AppSettings {
   language: Language;
@@ -21,6 +69,9 @@ export interface AppSettings {
   vadSilenceMs?: number;
   bargeInEnabled?: boolean;
   echoGuardMode?: EchoGuardMode;
+  wakeWordEnabled?: boolean;
+  wakeWordWindowSecs?: number;
+  avatar?: AvatarSettings;
 }
 
 export interface VoiceDiagnostics {
@@ -28,6 +79,12 @@ export interface VoiceDiagnostics {
   whisperBackend: string;
   whisperModel: string | null;
   vadReady: boolean;
+}
+
+export interface WakeWordStatus {
+  ready: boolean;
+  activeModel: string | null;
+  customModelPath: string;
 }
 
 export interface VisionModelInfo {
@@ -169,6 +226,14 @@ export function saveDeepgramApiKey(apiKey: string): Promise<boolean> {
   return invoke<boolean>("save_deepgram_api_key", { apiKey });
 }
 
+export function getWakeWordStatus(): Promise<WakeWordStatus> {
+  return invoke<WakeWordStatus>("get_wake_word_status");
+}
+
+export function downloadWakeWordModels(): Promise<WakeWordStatus> {
+  return invoke<WakeWordStatus>("download_wake_word_models");
+}
+
 export function sendTextMessage(text: string): Promise<void> {
   return invoke<void>("send_text_message", { text });
 }
@@ -259,4 +324,62 @@ export function onOverlayClear(cb: () => void): Promise<UnlistenFn> {
 
 export function onOverlayControlBorder(cb: (active: boolean) => void): Promise<UnlistenFn> {
   return listen<boolean>("overlay:control_border", (event) => cb(event.payload));
+}
+
+export function saveAvatarAsset(slot: AvatarAssetSlot, bytes: Uint8Array): Promise<string> {
+  return invoke<string>("save_avatar_asset", { slot, bytes: Array.from(bytes) });
+}
+
+export function loadAvatarAsset(fileName: string): Promise<ArrayBuffer> {
+  return invoke<ArrayBuffer>("load_avatar_asset", { fileName });
+}
+
+export function deleteAvatarAsset(slot: AvatarAssetSlot): Promise<void> {
+  return invoke<void>("delete_avatar_asset", { slot });
+}
+
+export function setAvatarPosition(x: number, y: number): Promise<void> {
+  return invoke<void>("set_avatar_position", { x, y }).catch(() => {});
+}
+
+export function setAvatarLocked(locked: boolean): Promise<void> {
+  return invoke<void>("set_avatar_locked", { locked });
+}
+
+export function setAvatarAlwaysOnTop(alwaysOnTop: boolean): Promise<void> {
+  return invoke<void>("set_avatar_always_on_top", { alwaysOnTop });
+}
+
+export function setAvatarSize(sizePx: number): Promise<number> {
+  return invoke<number>("set_avatar_size", { sizePx });
+}
+
+export function setAvatarSitMode(sit: boolean): Promise<void> {
+  return invoke<void>("set_avatar_sit_mode", { sit });
+}
+
+export function setAvatarRotation(rotationDeg: number): Promise<number> {
+  return invoke<number>("set_avatar_rotation", { rotationDeg });
+}
+
+export function toggleAvatarVisible(): Promise<boolean> {
+  return invoke<boolean>("toggle_avatar_visible");
+}
+
+export function toggleDockFromAvatar(): Promise<void> {
+  return invoke<void>("toggle_dock_from_avatar").catch(() => {});
+}
+
+export function onAvatarAudioLevel(cb: (level: number) => void): Promise<UnlistenFn> {
+  return listen<number>("avatar:audio_level", (event) => cb(event.payload));
+}
+
+export function onAvatarSettingsUpdated(
+  cb: (settings: AvatarSettings) => void,
+): Promise<UnlistenFn> {
+  return listen<AvatarSettings>("avatar:settings_updated", (event) => cb(event.payload));
+}
+
+export function onAvatarAltHeld(cb: (held: boolean) => void): Promise<UnlistenFn> {
+  return listen<boolean>("avatar:alt_held", (event) => cb(event.payload));
 }

@@ -143,6 +143,13 @@ export interface TranslationDict {
     deepgramClearBtn: string;
     deepgramSaved: string;
     deepgramCleared: string;
+    wakeWordTitle: string;
+    wakeWordEnableLabel: string;
+    wakeWordReady: string;
+    wakeWordMissing: string;
+    wakeWordDownloadBtn: string;
+    wakeWordDownloading: string;
+    wakeWordHint: string;
     saveBtn: string;
     saving: string;
     savedNotice: string;
@@ -151,6 +158,33 @@ export interface TranslationDict {
     usageWeekly: string;
     usageMonthly: string;
     usageRemaining: (percent: number) => string;
+    avatarTitle: string;
+    avatarEnabled: string;
+    avatarModeLabel: string;
+    avatarModes: {
+      rig2d: string;
+      image: string;
+      vrm: string;
+    };
+    avatarAlwaysOnTop: string;
+    avatarAlwaysOnTopHint: string;
+    avatarLocked: string;
+    avatarSizeLabel: string;
+    avatarBounce: string;
+    avatarTalkThreshold: string;
+    avatarImageSlotsTitle: string;
+    avatarSlotIdle: string;
+    avatarSlotTalking: string;
+    avatarSlotBlink: string;
+    avatarSlotThinking: string;
+    avatarUploadBtn: string;
+    avatarClearBtn: string;
+    avatarLoadedTag: string;
+    avatarVrmFileLabel: string;
+    avatarVrmHint: string;
+    avatarVrmSpringBones: string;
+    avatarVrmSitMode: string;
+    avatarVrmRotationLabel: string;
   };
 }
 
@@ -313,6 +347,14 @@ export const es: TranslationDict = {
     deepgramClearBtn: "Quitar",
     deepgramSaved: "Clave de Deepgram guardada.",
     deepgramCleared: "Clave de Deepgram eliminada (usando Whisper local).",
+    wakeWordTitle: "Palabra clave local (openWakeWord)",
+    wakeWordEnableLabel: "Despertar solo al decir la palabra clave (en Manos libres)",
+    wakeWordReady: "Lista",
+    wakeWordMissing: "Faltan modelos (3.6 MB)",
+    wakeWordDownloadBtn: "Descargar openWakeWord (3.6 MB)",
+    wakeWordDownloading: "Descargando modelos...",
+    wakeWordHint:
+      "Escucha 100% en local ($0 en reposo). Incluye «Hey Jarvis» listo para usar y soporta tu propio «hey_companion.onnx» en la carpeta de modelos.",
     saveBtn: "Guardar cambios",
     saving: "Guardando...",
     savedNotice: "Cambios guardados.",
@@ -321,5 +363,34 @@ export const es: TranslationDict = {
     usageWeekly: "Semanal",
     usageMonthly: "Mensual",
     usageRemaining: (percent) => `${percent}% libre`,
+    avatarTitle: "Avatar de escritorio",
+    avatarEnabled: "Mostrar avatar flotante en el escritorio",
+    avatarModeLabel: "Tipo de avatar",
+    avatarModes: {
+      rig2d: "Rig 2D integrado (ultraligero, 0 VRAM)",
+      image: "Imagen / PNGTuber (1 o varias JPG/PNG)",
+      vrm: "Avatar 3D (.vrm con carga diferida)",
+    },
+    avatarAlwaysOnTop: "Siempre encima de otras ventanas",
+    avatarAlwaysOnTopHint:
+      "También puedes decir por voz «no te superpongas» o «oculta el avatar» en cualquier momento.",
+    avatarLocked: "Bloquear posición (click-through — Ctrl+Shift+A para alternar)",
+    avatarSizeLabel: "Tamaño del avatar",
+    avatarBounce: "Rebote suave al hablar",
+    avatarTalkThreshold: "Sensibilidad para abrir boca",
+    avatarImageSlotsTitle: "Imágenes del avatar (JPG, PNG o WebP)",
+    avatarSlotIdle: "Reposo (principal)",
+    avatarSlotTalking: "Hablando (opcional)",
+    avatarSlotBlink: "Parpadeo (opcional)",
+    avatarSlotThinking: "Pensando (opcional)",
+    avatarUploadBtn: "Cargar",
+    avatarClearBtn: "Quitar",
+    avatarLoadedTag: "Cargado",
+    avatarVrmFileLabel: "Modelo 3D (.vrm)",
+    avatarVrmHint:
+      "Se limita a 24 FPS al hablar y libera la VRAM automáticamente al ocultar el avatar.",
+    avatarVrmSpringBones: "Física de pelo y ropa (SpringBones, usa más CPU)",
+    avatarVrmSitMode: "Mantener sentada (o di «sentate» / «parate»)",
+    avatarVrmRotationLabel: "Rotación 3D (o clic derecho + arrastrar)",
   },
 };

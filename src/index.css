@@ -42,9 +42,24 @@
   animation: overlay-border-pulse 1.8s ease-in-out infinite;
 }
 
+@keyframes avatar-breathe {
+  0%,
+  100% {
+    transform: translate3d(0, 0px, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(0, -3px, 0) scale(1.012);
+  }
+}
+
+.avatar-breathe {
+  animation: avatar-breathe 3.8s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .overlay-ring,
-  .overlay-control-border {
+  .overlay-control-border,
+  .avatar-breathe {
     animation: none;
   }
 }

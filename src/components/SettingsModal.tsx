@@ -1,17 +1,25 @@
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { t, toFriendlyError } from "../i18n";
 import {
+  DEFAULT_AVATAR_SETTINGS,
   DEFAULT_VOICE_ID,
+  deleteAvatarAsset,
   downloadVoicePack,
+  downloadWakeWordModels,
   getUsage,
   getVoicePackStatus,
+  getWakeWordStatus,
   hasDeepgramApiKey,
   listModels,
   onVoiceDownloadProgress,
+  saveAvatarAsset,
   saveDeepgramApiKey,
   saveSettings,
   validateAndSaveApiKey,
   type AppSettings,
+  type AvatarAssetSlot,
+  type AvatarMode,
+  type AvatarSettings,
   type EchoGuardMode,
   type Language,
   type MouseSpeed,
@@ -19,6 +27,7 @@ import {
   type UsageSnapshot,
   type VisionModelInfo,
   type VoicePackStatus,
+  type WakeWordStatus,
 } from "../lib/tauri";
 
 export interface SettingsModalProps {
@@ -51,7 +60,17 @@ export function SettingsModal({
   const [vadSilenceMs, setVadSilenceMs] = useState<number>(
     settings.vadSilenceMs ?? 600,
   );
+  const [wakeWordEnabled, setWakeWordEnabled] = useState<boolean>(
+    settings.wakeWordEnabled ?? false,
+  );
+  const [wakeWordStatus, setWakeWordStatus] = useState<WakeWordStatus | null>(null);
+  const [downloadingWakeWord, setDownloadingWakeWord] = useState(false);
   const [hotkey, setHotkey] = useState<string>(settings.hotkey);
+  const [avatar, setAvatar] = useState<AvatarSettings>({
+    ...DEFAULT_AVATAR_SETTINGS,
+    ...(settings.avatar ?? {}),
+  });
+  const [uploadingSlot, setUploadingSlot] = useState<AvatarAssetSlot | null>(null);
 
   const [models, setModels] = useState<VisionModelInfo[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
@@ -97,7 +116,9 @@ export function SettingsModal({
     setBargeInEnabled(current.bargeInEnabled ?? true);
     setEchoGuardMode(current.echoGuardMode ?? "standard");
     setVadSilenceMs(current.vadSilenceMs ?? 600);
+    setWakeWordEnabled(current.wakeWordEnabled ?? false);
     setHotkey(current.hotkey);
+    setAvatar({ ...DEFAULT_AVATAR_SETTINGS, ...(current.avatar ?? {}) });
     setErrorMessage(null);
     setSavedNotice(null);
     setKeyNotice(null);
@@ -130,6 +151,12 @@ export function SettingsModal({
     void hasDeepgramApiKey()
       .then((configured) => {
         if (!cancelled) setDeepgramConfigured(Boolean(configured));
+      })
+      .catch(() => {});
+
+    void getWakeWordStatus()
+      .then((status) => {
+        if (!cancelled) setWakeWordStatus(status);
       })
       .catch(() => {});
 
@@ -189,11 +216,13 @@ export function SettingsModal({
       bargeInEnabled,
       echoGuardMode,
       vadSilenceMs,
+      wakeWordEnabled,
       hotkey: hotkey.trim() || "Ctrl+Shift+Space",
       voiceId:
         language !== settings.language
           ? DEFAULT_VOICE_ID[language]
           : settings.voiceId,
+      avatar,
     };
 
     try {
@@ -204,6 +233,54 @@ export function SettingsModal({
       setErrorMessage(toFriendlyError(err, language));
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleAvatarFileUpload(slot: AvatarAssetSlot, file: File | null) {
+    if (!file) return;
+    setErrorMessage(null);
+    setUploadingSlot(slot);
+    try {
+      const buf = await file.arrayBuffer();
+      const savedFileName = await saveAvatarAsset(slot, new Uint8Array(buf));
+      setAvatar((prev) => {
+        const next: AvatarSettings =
+          slot === "vrm"
+            ? { ...prev, vrmFile: savedFileName }
+            : {
+                ...prev,
+                imageSlots: { ...prev.imageSlots, [slot]: savedFileName },
+              };
+        onSettingsSaved({ ...settingsRef.current, avatar: next });
+        return next;
+      });
+    } catch (err) {
+      setErrorMessage(toFriendlyError(err, language));
+    } finally {
+      setUploadingSlot(null);
+    }
+  }
+
+  async function handleAvatarSlotClear(slot: AvatarAssetSlot) {
+    setErrorMessage(null);
+    setUploadingSlot(slot);
+    try {
+      await deleteAvatarAsset(slot);
+      setAvatar((prev) => {
+        const next: AvatarSettings =
+          slot === "vrm"
+            ? { ...prev, vrmFile: null }
+            : {
+                ...prev,
+                imageSlots: { ...prev.imageSlots, [slot]: null },
+              };
+        onSettingsSaved({ ...settingsRef.current, avatar: next });
+        return next;
+      });
+    } catch (err) {
+      setErrorMessage(toFriendlyError(err, language));
+    } finally {
+      setUploadingSlot(null);
     }
   }
 
@@ -250,6 +327,19 @@ export function SettingsModal({
       setErrorMessage(toFriendlyError(err, language));
     } finally {
       setSavingDeepgram(false);
+    }
+  }
+
+  async function handleDownloadWakeWord() {
+    setErrorMessage(null);
+    setDownloadingWakeWord(true);
+    try {
+      const status = await downloadWakeWordModels();
+      setWakeWordStatus(status);
+    } catch (err) {
+      setErrorMessage(toFriendlyError(err, language));
+    } finally {
+      setDownloadingWakeWord(false);
     }
   }
 
@@ -472,6 +562,320 @@ export function SettingsModal({
             </div>
           </div>
 
+          {/* Desktop Avatar */}
+          <section className="space-y-3 border-t border-stone-200 pt-3">
+            <h3 className="text-sm font-bold text-stone-900">
+              {dict.settings.avatarTitle}
+            </h3>
+
+            <label className="flex items-center gap-2 text-sm text-stone-800">
+              <input
+                type="checkbox"
+                checked={avatar.enabled}
+                onChange={(e) =>
+                  setAvatar((prev) => ({ ...prev, enabled: e.target.checked }))
+                }
+                className="h-4 w-4 rounded border-stone-300 text-blue-700"
+              />
+              <span>{dict.settings.avatarEnabled}</span>
+            </label>
+
+            <div className="space-y-1">
+              <label
+                htmlFor="settings-avatar-mode"
+                className="block text-xs font-semibold text-stone-700"
+              >
+                {dict.settings.avatarModeLabel}
+              </label>
+              <select
+                id="settings-avatar-mode"
+                value={avatar.mode}
+                onChange={(e) =>
+                  setAvatar((prev) => ({
+                    ...prev,
+                    mode: e.target.value as AvatarMode,
+                  }))
+                }
+                className="min-h-10 w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm text-stone-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              >
+                <option value="rig2d">{dict.settings.avatarModes.rig2d}</option>
+                <option value="image">{dict.settings.avatarModes.image}</option>
+                <option value="vrm">{dict.settings.avatarModes.vrm}</option>
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="flex items-center gap-2 text-sm text-stone-800">
+                <input
+                  type="checkbox"
+                  checked={avatar.alwaysOnTop}
+                  onChange={(e) =>
+                    setAvatar((prev) => ({
+                      ...prev,
+                      alwaysOnTop: e.target.checked,
+                    }))
+                  }
+                  className="h-4 w-4 rounded border-stone-300 text-blue-700"
+                />
+                <span>{dict.settings.avatarAlwaysOnTop}</span>
+              </label>
+              <p className="text-xs text-stone-600">
+                {dict.settings.avatarAlwaysOnTopHint}
+              </p>
+
+              <label className="flex items-center gap-2 text-sm text-stone-800">
+                <input
+                  type="checkbox"
+                  checked={avatar.locked}
+                  onChange={(e) =>
+                    setAvatar((prev) => ({ ...prev, locked: e.target.checked }))
+                  }
+                  className="h-4 w-4 rounded border-stone-300 text-blue-700"
+                />
+                <span>{dict.settings.avatarLocked}</span>
+              </label>
+
+              {avatar.mode !== "vrm" && (
+                <label className="flex items-center gap-2 text-sm text-stone-800">
+                  <input
+                    type="checkbox"
+                    checked={avatar.bounceEnabled}
+                    onChange={(e) =>
+                      setAvatar((prev) => ({
+                        ...prev,
+                        bounceEnabled: e.target.checked,
+                      }))
+                    }
+                    className="h-4 w-4 rounded border-stone-300 text-blue-700"
+                  />
+                  <span>{dict.settings.avatarBounce}</span>
+                </label>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex justify-between text-xs font-semibold text-stone-700">
+                <label htmlFor="settings-avatar-size">
+                  {dict.settings.avatarSizeLabel}
+                </label>
+                <span>{avatar.sizePx} px</span>
+              </div>
+              <input
+                id="settings-avatar-size"
+                type="range"
+                min={120}
+                max={720}
+                step={10}
+                value={avatar.sizePx}
+                onChange={(e) =>
+                  setAvatar((prev) => ({
+                    ...prev,
+                    sizePx: Number(e.target.value),
+                  }))
+                }
+                className="w-full"
+              />
+            </div>
+
+            {avatar.mode === "image" && (
+              <div className="space-y-2 rounded-xl border border-stone-200 bg-stone-50 p-3">
+                <p className="text-xs font-semibold text-stone-800">
+                  {dict.settings.avatarImageSlotsTitle}
+                </p>
+                {(
+                  [
+                    { key: "idle", label: dict.settings.avatarSlotIdle },
+                    { key: "talking", label: dict.settings.avatarSlotTalking },
+                    { key: "blink", label: dict.settings.avatarSlotBlink },
+                    { key: "thinking", label: dict.settings.avatarSlotThinking },
+                  ] as const
+                ).map(({ key, label }) => {
+                  const fileVal = avatar.imageSlots[key];
+                  return (
+                    <div
+                      key={key}
+                      className="flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <span className="font-medium text-stone-800">{label}</span>
+                        {fileVal && (
+                          <span className="ml-1.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                            {dict.settings.avatarLoadedTag}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <label className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1 font-semibold text-stone-800 hover:bg-stone-100">
+                          {dict.settings.avatarUploadBtn}
+                          <input
+                            type="file"
+                            accept="image/jpeg,image/png,image/webp"
+                            disabled={uploadingSlot === key}
+                            onChange={(e) => {
+                              void handleAvatarFileUpload(
+                                key,
+                                e.target.files?.[0] ?? null,
+                              );
+                              e.target.value = "";
+                            }}
+                            className="sr-only"
+                          />
+                        </label>
+                        {fileVal && (
+                          <button
+                            type="button"
+                            disabled={uploadingSlot === key}
+                            onClick={() => void handleAvatarSlotClear(key)}
+                            className="rounded-lg border border-stone-300 bg-white px-2 py-1 font-semibold text-red-700 hover:bg-red-50"
+                          >
+                            {dict.settings.avatarClearBtn}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                <div className="space-y-1 pt-1">
+                  <div className="flex justify-between text-xs font-medium text-stone-700">
+                    <label htmlFor="settings-avatar-threshold">
+                      {dict.settings.avatarTalkThreshold}
+                    </label>
+                    <span>{Math.round(avatar.talkThreshold * 100)}%</span>
+                  </div>
+                  <input
+                    id="settings-avatar-threshold"
+                    type="range"
+                    min={0.03}
+                    max={0.35}
+                    step={0.01}
+                    value={avatar.talkThreshold}
+                    onChange={(e) =>
+                      setAvatar((prev) => ({
+                        ...prev,
+                        talkThreshold: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full"
+                  />
+                </div>
+              </div>
+            )}
+
+            {avatar.mode === "vrm" && (
+              <div className="space-y-2 rounded-xl border border-stone-200 bg-stone-50 p-3">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0 flex-1">
+                    <span className="font-semibold text-stone-800">
+                      {dict.settings.avatarVrmFileLabel}
+                    </span>
+                    {avatar.vrmFile && (
+                      <span className="ml-1.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                        {dict.settings.avatarLoadedTag}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <label className="cursor-pointer rounded-lg border border-stone-300 bg-white px-2.5 py-1 font-semibold text-stone-800 hover:bg-stone-100">
+                      {dict.settings.avatarUploadBtn}
+                      <input
+                        type="file"
+                        accept=".vrm"
+                        disabled={uploadingSlot === "vrm"}
+                        onChange={(e) => {
+                          void handleAvatarFileUpload(
+                            "vrm",
+                            e.target.files?.[0] ?? null,
+                          );
+                          e.target.value = "";
+                        }}
+                        className="sr-only"
+                      />
+                    </label>
+                    {avatar.vrmFile && (
+                      <button
+                        type="button"
+                        disabled={uploadingSlot === "vrm"}
+                        onClick={() => void handleAvatarSlotClear("vrm")}
+                        className="rounded-lg border border-stone-300 bg-white px-2 py-1 font-semibold text-red-700 hover:bg-red-50"
+                      >
+                        {dict.settings.avatarClearBtn}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-stone-800">
+                  <input
+                    type="checkbox"
+                    checked={avatar.vrmSpringBones}
+                    onChange={(e) =>
+                      setAvatar((prev) => ({
+                        ...prev,
+                        vrmSpringBones: e.target.checked,
+                      }))
+                    }
+                    className="h-4 w-4 rounded border-stone-300 text-blue-700"
+                  />
+                  <span>{dict.settings.avatarVrmSpringBones}</span>
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-stone-800">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(avatar.vrmSitMode)}
+                    onChange={(e) =>
+                      setAvatar((prev) => ({
+                        ...prev,
+                        vrmSitMode: e.target.checked,
+                      }))
+                    }
+                    className="h-4 w-4 rounded border-stone-300 text-blue-700"
+                  />
+                  <span>{dict.settings.avatarVrmSitMode}</span>
+                </label>
+
+                <div className="space-y-1 pt-1">
+                  <div className="flex items-center justify-between text-xs font-medium text-stone-700">
+                    <label htmlFor="settings-avatar-rotation">
+                      {dict.settings.avatarVrmRotationLabel}
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <span>{Math.round(avatar.vrmRotationDeg ?? 0)}°</span>
+                      {(avatar.vrmRotationDeg ?? 0) !== 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAvatar((prev) => ({ ...prev, vrmRotationDeg: 0 }))
+                          }
+                          className="rounded border border-stone-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-stone-700 hover:bg-stone-100"
+                        >
+                          0°
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <input
+                    id="settings-avatar-rotation"
+                    type="range"
+                    min={-180}
+                    max={180}
+                    step={5}
+                    value={avatar.vrmRotationDeg ?? 0}
+                    onChange={(e) =>
+                      setAvatar((prev) => ({
+                        ...prev,
+                        vrmRotationDeg: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full"
+                  />
+                </div>
+                <p className="text-xs text-stone-600">{dict.settings.avatarVrmHint}</p>
+              </div>
+            )}
+          </section>
+
           {savedNotice && (
             <p className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-medium text-emerald-900">
               {savedNotice}
@@ -681,6 +1085,47 @@ export function SettingsModal({
             <p className="rounded-lg bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-900">
               {deepgramNotice}
             </p>
+          )}
+        </section>
+
+        {/* Local openWakeWord */}
+        <section className="space-y-2 border-t border-stone-200 pt-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-bold text-stone-900">
+              {dict.settings.wakeWordTitle}
+            </h3>
+            <span
+              className={`text-xs font-semibold ${
+                wakeWordStatus?.ready ? "text-emerald-700" : "text-stone-500"
+              }`}
+            >
+              {wakeWordStatus?.ready
+                ? `${dict.settings.wakeWordReady} (${wakeWordStatus.activeModel ?? "onnx"})`
+                : dict.settings.wakeWordMissing}
+            </span>
+          </div>
+          <p className="text-xs text-stone-600">{dict.settings.wakeWordHint}</p>
+          <label className="flex items-center gap-2 text-sm font-medium text-stone-800">
+            <input
+              type="checkbox"
+              checked={wakeWordEnabled}
+              disabled={!wakeWordStatus?.ready}
+              onChange={(e) => setWakeWordEnabled(e.target.checked)}
+              className="h-4 w-4 rounded border-stone-300 text-blue-700 focus:ring-blue-600 disabled:opacity-50"
+            />
+            {dict.settings.wakeWordEnableLabel}
+          </label>
+          {!wakeWordStatus?.ready && (
+            <button
+              type="button"
+              onClick={() => void handleDownloadWakeWord()}
+              disabled={downloadingWakeWord}
+              className="min-h-10 w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-semibold text-stone-900 hover:bg-stone-100 disabled:opacity-60"
+            >
+              {downloadingWakeWord
+                ? dict.settings.wakeWordDownloading
+                : dict.settings.wakeWordDownloadBtn}
+            </button>
           )}
         </section>
       </div>

@@ -9,10 +9,91 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use rodio::buffer::SamplesBuffer;
-use rodio::{OutputStream, Sink};
+use rodio::{OutputStream, Sink, Source};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+pub type AudioLevelCallback = Arc<dyn Fn(f32) + Send + Sync>;
+
+/// Envuelve cualquier `rodio::Source<Item = i16>` y calcula el nivel RMS cada ~33ms (30Hz)
+/// sin asignaciones en heap para sincronizar la boca del avatar con la voz real.
+pub struct MeteredSource<S> {
+    inner: S,
+    callback: Option<AudioLevelCallback>,
+    window_samples: usize,
+    sample_count: usize,
+    sum_sq: f64,
+}
+
+impl<S: Source<Item = i16>> MeteredSource<S> {
+    pub fn new(inner: S, callback: Option<AudioLevelCallback>) -> Self {
+        let sr = inner.sample_rate().max(1) as usize;
+        let ch = inner.channels().max(1) as usize;
+        // Ventana de ~33ms (30 emisiones/seg máximo mientras suena audio).
+        let window_samples = ((sr * ch) / 30).max(128);
+        Self {
+            inner,
+            callback,
+            window_samples,
+            sample_count: 0,
+            sum_sq: 0.0,
+        }
+    }
+
+    fn emit_level(&mut self) {
+        if self.sample_count == 0 {
+            return;
+        }
+        let rms = (self.sum_sq / self.sample_count as f64).sqrt() / 32768.0;
+        // Curva perceptual suave con compuerta de ruido muy baja.
+        let level = if rms < 0.004 {
+            0.0
+        } else {
+            ((rms * 2.8).sqrt().min(1.0)) as f32
+        };
+        if let Some(ref cb) = self.callback {
+            cb(level);
+        }
+        self.sample_count = 0;
+        self.sum_sq = 0.0;
+    }
+}
+
+impl<S: Source<Item = i16>> Iterator for MeteredSource<S> {
+    type Item = i16;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let sample = self.inner.next()?;
+        if self.callback.is_some() {
+            let s = f64::from(sample);
+            self.sum_sq += s * s;
+            self.sample_count += 1;
+            if self.sample_count >= self.window_samples {
+                self.emit_level();
+            }
+        }
+        Some(sample)
+    }
+}
+
+impl<S: Source<Item = i16>> Source for MeteredSource<S> {
+    fn current_frame_len(&self) -> Option<usize> {
+        self.inner.current_frame_len()
+    }
+
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+}
 
 use super::{
     configure_background_process, find_sidecar_binary, is_safe_single_name, TtsEngine, VoiceError,
@@ -74,6 +155,7 @@ struct AudioPlaybackWorker {
     cmd_tx: Mutex<Option<mpsc::Sender<PlaybackCmd>>>,
     generation: Arc<AtomicU64>,
     is_speaking: Arc<AtomicBool>,
+    level_callback: Arc<Mutex<Option<AudioLevelCallback>>>,
 }
 
 impl AudioPlaybackWorker {
@@ -82,7 +164,12 @@ impl AudioPlaybackWorker {
             cmd_tx: Mutex::new(None),
             generation: Arc::new(AtomicU64::new(0)),
             is_speaking,
+            level_callback: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn set_level_callback(&self, cb: AudioLevelCallback) {
+        *lock_unpoisoned(&self.level_callback) = Some(cb);
     }
 
     fn ensure_started(&self) -> Result<mpsc::Sender<PlaybackCmd>, VoiceError> {
@@ -97,10 +184,13 @@ impl AudioPlaybackWorker {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), VoiceError>>(1);
         let is_speaking = Arc::clone(&self.is_speaking);
         let generation_ref = Arc::clone(&self.generation);
+        let level_callback = Arc::clone(&self.level_callback);
 
         thread::Builder::new()
             .name("ai-companion-audio-playback".into())
-            .spawn(move || playback_thread_main(cmd_rx, ready_tx, is_speaking, generation_ref))
+            .spawn(move || {
+                playback_thread_main(cmd_rx, ready_tx, is_speaking, generation_ref, level_callback)
+            })
             .map_err(|e| VoiceError::Audio(e.to_string()))?;
 
         match ready_rx.recv() {
@@ -192,7 +282,13 @@ fn playback_thread_main(
     ready_tx: mpsc::SyncSender<Result<(), VoiceError>>,
     is_speaking: Arc<AtomicBool>,
     latest_generation: Arc<AtomicU64>,
+    level_callback: Arc<Mutex<Option<AudioLevelCallback>>>,
 ) {
+    let emit_zero = || {
+        if let Some(ref cb) = *lock_unpoisoned(&level_callback) {
+            cb(0.0);
+        }
+    };
     let (_stream, stream_handle) = match OutputStream::try_default() {
         Ok(pair) => pair,
         Err(e) => {
@@ -240,7 +336,8 @@ fn playback_thread_main(
                     active_generation = generation;
                 }
                 let source = SamplesBuffer::new(channels, sample_rate, samples);
-                sink.append(source);
+                let cb_opt = lock_unpoisoned(&level_callback).clone();
+                sink.append(MeteredSource::new(source, cb_opt));
                 is_speaking.store(true, Ordering::SeqCst);
             }
             Ok(PlaybackCmd::Stop { new_generation }) => {
@@ -250,6 +347,7 @@ fn playback_thread_main(
                     sink = next_sink;
                 }
                 is_speaking.store(false, Ordering::SeqCst);
+                emit_zero();
             }
             Ok(PlaybackCmd::WaitDrain {
                 generation,
@@ -273,17 +371,19 @@ fn playback_thread_main(
                 }
                 if latest_generation.load(Ordering::SeqCst) <= generation {
                     is_speaking.store(false, Ordering::SeqCst);
+                    emit_zero();
                 }
                 let _ = done_tx.try_send(());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if sink.empty() {
-                    is_speaking.store(false, Ordering::SeqCst);
+                if sink.empty() && is_speaking.swap(false, Ordering::SeqCst) {
+                    emit_zero();
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 sink.stop();
                 is_speaking.store(false, Ordering::SeqCst);
+                emit_zero();
                 break;
             }
         }
@@ -454,6 +554,10 @@ impl PiperSidecarTts {
             playback: Arc::new(AudioPlaybackWorker::new(Arc::clone(&is_speaking))),
             is_speaking,
         }
+    }
+
+    pub fn set_audio_level_callback(&self, cb: AudioLevelCallback) {
+        self.playback.set_level_callback(cb);
     }
 }
 
@@ -741,5 +845,30 @@ mod tests {
             .is_ok());
         assert!(!first_called.load(Ordering::SeqCst));
         assert!(!tts.is_speaking());
+    }
+
+    #[test]
+    fn metered_source_reports_zero_for_silence_and_positive_for_tone() {
+        let levels = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let levels_cb = Arc::clone(&levels);
+        let cb: AudioLevelCallback = Arc::new(move |lvl| {
+            levels_cb.lock().unwrap().push(lvl);
+        });
+
+        // 1600 samples at 16kHz = 100ms -> ~3 windows of 33ms.
+        let silent = SamplesBuffer::new(1, 16_000, vec![0i16; 1600]);
+        let _ = MeteredSource::new(silent, Some(Arc::clone(&cb))).count();
+        {
+            let recorded = levels.lock().unwrap();
+            assert!(!recorded.is_empty());
+            assert!(recorded.iter().all(|&v| v == 0.0));
+        }
+        levels.lock().unwrap().clear();
+
+        let loud = SamplesBuffer::new(1, 16_000, vec![12_000i16; 1600]);
+        let _ = MeteredSource::new(loud, Some(cb)).count();
+        let recorded = levels.lock().unwrap();
+        assert!(!recorded.is_empty());
+        assert!(recorded.iter().all(|&v| v > 0.3 && v <= 1.0));
     }
 }

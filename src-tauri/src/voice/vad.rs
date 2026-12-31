@@ -58,8 +58,8 @@ impl Default for SpeechSegmenterConfig {
         Self {
             speech_start_threshold: 0.55,
             speech_start_frames: 3, // ~96 ms
-            speech_end_threshold: 0.35,
-            silence_end_ms: 600,
+            speech_end_threshold: 0.22,
+            silence_end_ms: 900,
             pre_roll_frames: 10, // ~320 ms
             min_speech_ms: 250,
             max_speech_ms: 25_000,
@@ -136,6 +136,10 @@ impl SpeechSegmenter {
 
     pub fn is_in_speech(&self) -> bool {
         self.in_speech
+    }
+
+    pub fn active_samples_f32(&self) -> &[f32] {
+        &self.active_samples
     }
 
     pub fn reset(&mut self) {
@@ -310,7 +314,7 @@ mod tests {
             Some(VadSegmentEvent::SpeechStart { barge_in: false })
         );
         // Silencio inmediato: solo hubo 3 frames (~96 ms < 250 ms).
-        for _ in 0..25 {
+        for _ in 0..32 {
             assert!(seg.push_frame(&loud_frame(0.0), 0.05, false, true).is_none());
         }
         assert!(!seg.is_in_speech());

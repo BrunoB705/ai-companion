@@ -1124,19 +1124,28 @@ fn launch_allowed_app(target: AllowedAppTarget) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let arg = match target {
-        AllowedAppTarget::Executable(exe) => exe,
-        AllowedAppTarget::Uri(uri) => uri,
-    };
-
-    // Fixed allow-listed literal passed via cmd start so Windows resolves
-    // App Paths (e.g. chrome.exe, excel.exe) and protocol URIs (ms-settings:, spotify:).
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", arg])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    match target {
+        AllowedAppTarget::Executable(exe) => std::process::Command::new("cmd")
+            .args(["/C", "start", "", exe])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        AllowedAppTarget::Uri(uri) => std::process::Command::new("cmd")
+            .args(["/C", "start", "", uri])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        AllowedAppTarget::Shortcut(path) => {
+            // explorer.exe abre accesos directos .lnk / .url de forma nativa sin pasar por cmd.
+            std::process::Command::new("explorer.exe")
+                .arg(path)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+    }
 }
 
 fn emit_abort(emit: &Arc<dyn Fn(AgentEvent) + Send + Sync>) {

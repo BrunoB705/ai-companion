@@ -112,7 +112,7 @@ pub const VAD_FRAME_SAMPLES: usize = 512;
 
 /// Calcula ganancia adaptativa basada en RMS (con tope suave) para que un pico aislado
 /// (ej. clic de tecla) no deje la voz demasiado baja, sin amplificar silencio puro.
-fn compute_speech_gain(samples: &[f32]) -> f32 {
+pub fn compute_speech_gain(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 1.0;
     }
@@ -134,16 +134,16 @@ fn compute_speech_gain(samples: &[f32]) -> f32 {
     peak_gain.max(rms_gain).min(12.0).max(1.0)
 }
 
-/// Normaliza suavemente muestras PCM `f32` a 16-bit mono sin amplificar silencio puro.
-pub fn f32_to_i16_samples(samples: &[f32]) -> Vec<i16> {
+/// Convierte muestras PCM `f32` a 16-bit mono aplicando una ganancia fija (sin bombeo por frame).
+pub fn f32_to_i16_with_gain(samples: &[f32], gain: f32) -> Vec<i16> {
     if samples.is_empty() {
         return Vec::new();
     }
-    let gain = compute_speech_gain(samples);
+    let g = if gain.is_finite() && gain > 0.0 { gain } else { 1.0 };
     samples
         .iter()
         .map(|&s| {
-            let clamped = (s * gain).clamp(-1.0, 1.0);
+            let clamped = (s * g).clamp(-1.0, 1.0);
             if clamped < 0.0 {
                 (clamped * 32_768.0).round() as i16
             } else {
@@ -151,6 +151,15 @@ pub fn f32_to_i16_samples(samples: &[f32]) -> Vec<i16> {
             }
         })
         .collect()
+}
+
+/// Normaliza suavemente muestras PCM `f32` a 16-bit mono sin amplificar silencio puro.
+pub fn f32_to_i16_samples(samples: &[f32]) -> Vec<i16> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let gain = compute_speech_gain(samples);
+    f32_to_i16_with_gain(samples, gain)
 }
 
 /// Resampler incremental que convierte bloques `cpal` arbitrarios en frames exactos de

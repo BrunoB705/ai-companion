@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod avatar;
 pub mod commands;
 pub mod input;
 pub mod provider;
@@ -26,7 +27,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::agent::{AgentOrchestrator, AgentState};
-use crate::commands::{emergency_stop, parse_hotkey_str, AppState, UnconfiguredProvider, DEFAULT_HOTKEY};
+use crate::avatar::AvatarAssetStore;
+use crate::commands::{
+    emergency_stop, parse_hotkey_str, sync_avatar_window, AppState, UnconfiguredProvider,
+    DEFAULT_HOTKEY,
+};
 use crate::input::{AbortMonitor, Win32InputController};
 use crate::provider::opencode_go::OpenCodeGoProvider;
 use crate::provider::LlmProvider;
@@ -47,6 +52,7 @@ struct EscapeHookContext {
 
 static ESCAPE_HOOK_CONTEXT: OnceLock<EscapeHookContext> = OnceLock::new();
 static ESCAPE_DOWN: AtomicBool = AtomicBool::new(false);
+const AVATAR_LOCK_HOTKEY: &str = "Ctrl+Shift+A";
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -115,12 +121,15 @@ pub fn run() {
     let stt: Arc<dyn SttEngine> = Arc::new(HybridStt::new(Arc::clone(&deepgram_stt), local_stt));
     let tts = Arc::new(PiperSidecarTts::new(models_dir, None));
     let tts_for_warmup = Arc::clone(&tts);
+    let tts_for_meter = Arc::clone(&tts);
     let tts_cancel = Arc::new(Mutex::new(CancellationToken::new()));
     let turn_cancel = Arc::new(Mutex::new(CancellationToken::new()));
     let current_agent_state = Arc::new(Mutex::new(AgentState::Idle));
     let last_voice_timing = Arc::new(Mutex::new(None));
     let control_border_active = Arc::new(AtomicBool::new(false));
     let highlight_active = Arc::new(AtomicBool::new(false));
+    let avatar_store = Arc::new(AvatarAssetStore::new(AvatarAssetStore::default_dir()));
+    let initial_avatar = initial_settings.avatar.clone();
 
     let app_state = AppState {
         settings_store,
@@ -143,15 +152,24 @@ pub fn run() {
         control_border_active: Arc::clone(&control_border_active),
         highlight_active: Arc::clone(&highlight_active),
         turn_running: Arc::new(AtomicBool::new(false)),
+        avatar_store,
     };
+
+    let avatar_lock_shortcut = parse_hotkey_str(AVATAR_LOCK_HOTKEY, initial_lang)
+        .expect("AVATAR_LOCK_HOTKEY must be valid");
+    let avatar_lock_shortcut_for_handler = avatar_lock_shortcut;
 
     tauri::Builder::default()
         .manage(app_state)
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, _shortcut, event| {
+                .with_handler(move |app, shortcut, event| {
                     if event.state == ShortcutState::Pressed {
-                        toggle_dock_window(app);
+                        if *shortcut == avatar_lock_shortcut_for_handler {
+                            toggle_avatar_lock(app);
+                        } else {
+                            toggle_dock_window(app);
+                        }
                     }
                 })
                 .build(),
@@ -168,6 +186,8 @@ pub fn run() {
             commands::get_voice_diagnostics,
             commands::has_deepgram_api_key,
             commands::save_deepgram_api_key,
+            commands::get_wake_word_status,
+            commands::download_wake_word_models,
             commands::send_text_message,
             commands::advance_guide_step,
             commands::respond_confirmation,
@@ -176,6 +196,17 @@ pub fn run() {
             commands::get_voice_pack_status,
             commands::get_latency_summary,
             commands::set_dock_size,
+            commands::save_avatar_asset,
+            commands::load_avatar_asset,
+            commands::delete_avatar_asset,
+            commands::set_avatar_position,
+            commands::set_avatar_locked,
+            commands::set_avatar_always_on_top,
+            commands::set_avatar_size,
+            commands::set_avatar_sit_mode,
+            commands::set_avatar_rotation,
+            commands::toggle_avatar_visible,
+            commands::toggle_dock_from_avatar,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -187,6 +218,15 @@ pub fn run() {
                 exclude_window_from_capture(&overlay);
                 let _ = overlay.set_ignore_cursor_events(true);
             }
+            if let Some(avatar) = app.get_webview_window("avatar") {
+                exclude_window_from_capture(&avatar);
+                sync_avatar_window(&handle, &initial_avatar);
+            }
+
+            let meter_handle = handle.clone();
+            tts_for_meter.set_audio_level_callback(Arc::new(move |level: f32| {
+                let _ = meter_handle.emit_to("avatar", "avatar:audio_level", level);
+            }));
 
             if let Err(err) = setup_system_tray(&handle, initial_lang) {
                 eprintln!("No se pudo crear el icono de bandeja: {err}");
@@ -197,6 +237,10 @@ pub fn run() {
             } else if let Some(state) = app.try_state::<AppState>() {
                 *state.registered_hotkey.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(initial_hotkey);
+            }
+
+            if let Err(err) = app.global_shortcut().register(avatar_lock_shortcut) {
+                eprintln!("No se pudo registrar el atajo de bloqueo de avatar ({AVATAR_LOCK_HOTKEY}): {err}");
             }
 
             tts_for_warmup.warmup(&initial_voice_id);
@@ -227,20 +271,99 @@ fn exclude_window_from_capture(window: &tauri::WebviewWindow) {
 }
 
 fn setup_system_tray(app: &AppHandle, lang: Language) -> tauri::Result<()> {
-    let (open_label, settings_label, quit_label) = match lang {
-        Language::Es => ("Abrir", "Configuración", "Salir"),
-        Language::En => ("Open", "Settings", "Quit"),
+    let (
+        open_label,
+        avatar_toggle_label,
+        avatar_top_label,
+        avatar_lock_label,
+        settings_label,
+        quit_label,
+    ) = match lang {
+        Language::Es => (
+            "Abrir",
+            "Mostrar / Ocultar avatar",
+            "Avatar siempre encima",
+            "Bloquear / Desbloquear avatar",
+            "Configuración",
+            "Salir",
+        ),
+        Language::En => (
+            "Open",
+            "Show / Hide avatar",
+            "Toggle avatar always on top",
+            "Lock / Unlock avatar",
+            "Settings",
+            "Quit",
+        ),
     };
 
     let open_item = MenuItem::with_id(app, "open", open_label, true, None::<&str>)?;
+    let avatar_toggle_item =
+        MenuItem::with_id(app, "avatar_toggle", avatar_toggle_label, true, None::<&str>)?;
+    let avatar_top_item =
+        MenuItem::with_id(app, "avatar_top", avatar_top_label, true, None::<&str>)?;
+    let avatar_lock_item =
+        MenuItem::with_id(app, "avatar_lock", avatar_lock_label, true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", settings_label, true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_item, &settings_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open_item,
+            &avatar_toggle_item,
+            &avatar_top_item,
+            &avatar_lock_item,
+            &settings_item,
+            &quit_item,
+        ],
+    )?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_dock_window(app),
+            "avatar_toggle" => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    let mut updated = state
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    updated.avatar.enabled = !updated.avatar.enabled;
+                    let _ = state.settings_store.save(&updated);
+                    let cfg = updated.avatar.clone();
+                    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = updated;
+                    sync_avatar_window(app, &cfg);
+                }
+            }
+            "avatar_top" => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    let mut updated = state
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    updated.avatar.always_on_top = !updated.avatar.always_on_top;
+                    let _ = state.settings_store.save(&updated);
+                    let cfg = updated.avatar.clone();
+                    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = updated;
+                    sync_avatar_window(app, &cfg);
+                }
+            }
+            "avatar_lock" => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    let mut updated = state
+                        .settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    updated.avatar.locked = !updated.avatar.locked;
+                    let _ = state.settings_store.save(&updated);
+                    let cfg = updated.avatar.clone();
+                    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = updated;
+                    sync_avatar_window(app, &cfg);
+                }
+            }
             "settings" => {
                 show_dock_window(app);
                 let _ = app.emit("ui:open_settings", ());
@@ -255,6 +378,21 @@ fn setup_system_tray(app: &AppHandle, lang: Language) -> tauri::Result<()> {
 
     builder.build(app)?;
     Ok(())
+}
+
+fn toggle_avatar_lock(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let mut updated = state
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        updated.avatar.locked = !updated.avatar.locked;
+        let _ = state.settings_store.save(&updated);
+        let cfg = updated.avatar.clone();
+        *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = updated;
+        sync_avatar_window(app, &cfg);
+    }
 }
 
 fn toggle_dock_window(app: &AppHandle) {

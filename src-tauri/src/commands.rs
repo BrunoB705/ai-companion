@@ -12,20 +12,23 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use xcap::Monitor;
 
+use crate::agent::fast_path::{match_avatar_voice_command, AvatarVoiceCommand};
 use crate::agent::{AgentEvent, AgentOrchestrator, AgentState, TurnOptions};
+use crate::avatar::{clamp_avatar_size, AvatarAssetSlot, AvatarAssetStore, AvatarError};
 use crate::input::AbortMonitor;
 use crate::provider::opencode_go::OpenCodeGoProvider;
 use crate::provider::{
     pick_default_model, LlmProvider, ProviderError, TurnRequest, TurnResponse, UsageSnapshot,
     VisionModelInfo,
 };
-use crate::storage::{AppSettings, Language, SecretStore, SettingsStore};
+use crate::storage::{AppSettings, AvatarSettings, Language, SecretStore, SettingsStore};
 use crate::vision::{MonitorGeometry, Rect};
 use crate::voice::{
     compute_summary, read_jsonl, AudioRecorder, DeepgramStt, HandsFreeCallbacks, HandsFreeConfig,
     HandsFreeController, HandsFreeEvent, LatencySummary, SttEngine, TtsEngine,
-    TurnLatencyTracker, VoiceError, VoiceModelManager, VoicePackStatus, PIPER_EN_US_CONFIG,
-    PIPER_EN_US_MODEL, PIPER_ES_ES_CONFIG, PIPER_ES_ES_MODEL, WHISPER_BASE_SPEC,
+    TurnLatencyTracker, VoiceError, VoiceModelManager, VoicePackStatus, OWW_EMBEDDING_SPEC,
+    OWW_HEY_JARVIS_SPEC, OWW_MELSPEC_SPEC, PIPER_EN_US_CONFIG, PIPER_EN_US_MODEL,
+    PIPER_ES_ES_CONFIG, PIPER_ES_ES_MODEL, WHISPER_BASE_SPEC,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,6 +69,14 @@ pub struct VoiceDiagnostics {
     pub whisper_backend: String,
     pub whisper_model: Option<String>,
     pub vad_ready: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WakeWordStatus {
+    pub ready: bool,
+    pub active_model: Option<String>,
+    pub custom_model_path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,9 +132,10 @@ pub struct AppState {
     pub turn_cancel: Arc<Mutex<CancellationToken>>,
     pub current_agent_state: Arc<Mutex<AgentState>>,
     pub last_voice_timing: Arc<Mutex<Option<(Instant, u64)>>>,
-    pub(crate) control_border_active: Arc<AtomicBool>,
-    pub(crate) highlight_active: Arc<AtomicBool>,
-    pub(crate) turn_running: Arc<AtomicBool>,
+    pub control_border_active: Arc<AtomicBool>,
+    pub highlight_active: Arc<AtomicBool>,
+    pub turn_running: Arc<AtomicBool>,
+    pub avatar_store: Arc<AvatarAssetStore>,
 }
 
 struct TurnRunningGuard(Arc<AtomicBool>);
@@ -281,7 +293,331 @@ pub fn save_settings(
     if let Some(provider) = read_unpoisoned(&state.provider).as_ref() {
         provider.set_reasoning_mode(settings.reasoning_mode);
     }
+    let prev_voice_cfg = {
+        let cur = lock_unpoisoned(&state.settings);
+        (
+            cur.wake_word_enabled,
+            cur.wake_word_window_secs,
+            cur.vad_silence_ms,
+            cur.barge_in_enabled,
+            cur.echo_guard_mode,
+        )
+    };
+    let next_voice_cfg = (
+        settings.wake_word_enabled,
+        settings.wake_word_window_secs,
+        settings.vad_silence_ms,
+        settings.barge_in_enabled,
+        settings.echo_guard_mode,
+    );
+
+    settings.avatar.size_px = clamp_avatar_size(settings.avatar.size_px);
+    let avatar_cfg = settings.avatar.clone();
     *lock_unpoisoned(&state.settings) = settings;
+    sync_avatar_window(&app, &avatar_cfg);
+
+    if prev_voice_cfg != next_voice_cfg && state.hands_free.is_active() {
+        let _ = set_hands_free_active(false, app.clone(), state.clone());
+        let _ = set_hands_free_active(true, app, state);
+    }
+    Ok(())
+}
+
+pub fn sync_avatar_window(app: &AppHandle, cfg: &AvatarSettings) {
+    let Some(win) = app.get_webview_window("avatar") else {
+        return;
+    };
+
+    let size = clamp_avatar_size(cfg.size_px);
+    let aspect = match cfg.mode {
+        crate::storage::AvatarMode::Vrm => 1.62,
+        _ => 1.18,
+    };
+    let height = ((size as f64) * aspect).round() as u32;
+    let _ = win.set_size(LogicalSize::new(f64::from(size), f64::from(height)));
+    let _ = win.set_always_on_top(cfg.always_on_top);
+    let _ = win.set_ignore_cursor_events(cfg.locked);
+
+    if let (Some(x), Some(y)) = (cfg.position_x, cfg.position_y) {
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+    } else if let Ok(Some(monitor)) = win.primary_monitor() {
+        let mon_pos = monitor.position();
+        let mon_size = monitor.size();
+        let scale = monitor.scale_factor();
+        let phys_w = (f64::from(size) * scale).round() as i32;
+        let phys_h = (f64::from(height) * scale).round() as i32;
+        let margin = (24.0 * scale).round() as i32;
+        let taskbar_margin = (64.0 * scale).round() as i32;
+        let x = mon_pos.x + (mon_size.width as i32 - phys_w - margin).max(0);
+        let y = mon_pos.y + (mon_size.height as i32 - phys_h - taskbar_margin).max(0);
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+    }
+
+    if cfg.enabled {
+        let _ = win.show();
+    } else {
+        let _ = win.hide();
+    }
+
+    let _ = app.emit_to("avatar", "avatar:settings_updated", cfg);
+}
+
+fn format_avatar_error(err: &AvatarError, lang: Language) -> String {
+    match (err, lang) {
+        (AvatarError::FileTooLarge, Language::Es) => {
+            "El archivo es demasiado grande (máximo 5 MB para imágenes y 30 MB para VRM).".into()
+        }
+        (AvatarError::FileTooLarge, Language::En) => {
+            "The file is too large (max 5 MB for images and 30 MB for VRM).".into()
+        }
+        (AvatarError::UnsupportedFormat, Language::Es) => {
+            "Formato no compatible. Usa JPG, PNG, WebP o un archivo .vrm válido.".into()
+        }
+        (AvatarError::UnsupportedFormat, Language::En) => {
+            "Unsupported format. Please use JPG, PNG, WebP, or a valid .vrm file.".into()
+        }
+        (_, Language::Es) => "No se pudo procesar el archivo del avatar.".into(),
+        (_, Language::En) => "Could not process the avatar file.".into(),
+    }
+}
+
+#[tauri::command]
+pub fn save_avatar_asset(
+    slot: String,
+    bytes: Vec<u8>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let lang = lock_unpoisoned(&state.settings).language;
+    let parsed_slot =
+        AvatarAssetSlot::parse(&slot).map_err(|e| format_avatar_error(&e, lang))?;
+    let file_name = state
+        .avatar_store
+        .save_asset(parsed_slot, &bytes)
+        .map_err(|e| format_avatar_error(&e, lang))?;
+
+    let mut updated = lock_unpoisoned(&state.settings).clone();
+    match parsed_slot {
+        AvatarAssetSlot::Idle => updated.avatar.image_slots.idle = Some(file_name.clone()),
+        AvatarAssetSlot::Talking => updated.avatar.image_slots.talking = Some(file_name.clone()),
+        AvatarAssetSlot::Blink => updated.avatar.image_slots.blink = Some(file_name.clone()),
+        AvatarAssetSlot::Thinking => {
+            updated.avatar.image_slots.thinking = Some(file_name.clone())
+        }
+        AvatarAssetSlot::Vrm => updated.avatar.vrm_file = Some(file_name.clone()),
+    }
+
+    state
+        .settings_store
+        .save(&updated)
+        .map_err(|_| format_storage_error(lang))?;
+    let avatar_cfg = updated.avatar.clone();
+    *lock_unpoisoned(&state.settings) = updated;
+    sync_avatar_window(&app, &avatar_cfg);
+    Ok(file_name)
+}
+
+#[tauri::command]
+pub fn load_avatar_asset(
+    file_name: String,
+    state: State<'_, AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    let lang = lock_unpoisoned(&state.settings).language;
+    let bytes = state
+        .avatar_store
+        .read_asset(&file_name)
+        .map_err(|e| format_avatar_error(&e, lang))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub fn delete_avatar_asset(
+    slot: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let lang = lock_unpoisoned(&state.settings).language;
+    let parsed_slot =
+        AvatarAssetSlot::parse(&slot).map_err(|e| format_avatar_error(&e, lang))?;
+    state.avatar_store.delete_slot(parsed_slot);
+
+    let mut updated = lock_unpoisoned(&state.settings).clone();
+    match parsed_slot {
+        AvatarAssetSlot::Idle => updated.avatar.image_slots.idle = None,
+        AvatarAssetSlot::Talking => updated.avatar.image_slots.talking = None,
+        AvatarAssetSlot::Blink => updated.avatar.image_slots.blink = None,
+        AvatarAssetSlot::Thinking => updated.avatar.image_slots.thinking = None,
+        AvatarAssetSlot::Vrm => updated.avatar.vrm_file = None,
+    }
+
+    state
+        .settings_store
+        .save(&updated)
+        .map_err(|_| format_storage_error(lang))?;
+    let avatar_cfg = updated.avatar.clone();
+    *lock_unpoisoned(&state.settings) = updated;
+    sync_avatar_window(&app, &avatar_cfg);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_avatar_position(
+    x: i32,
+    y: i32,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut updated = lock_unpoisoned(&state.settings).clone();
+    let lang = updated.language;
+    updated.avatar.position_x = Some(x);
+    updated.avatar.position_y = Some(y);
+    state
+        .settings_store
+        .save(&updated)
+        .map_err(|_| format_storage_error(lang))?;
+    *lock_unpoisoned(&state.settings) = updated;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_avatar_locked(
+    locked: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut updated = lock_unpoisoned(&state.settings).clone();
+    let lang = updated.language;
+    updated.avatar.locked = locked;
+    state
+        .settings_store
+        .save(&updated)
+        .map_err(|_| format_storage_error(lang))?;
+    let avatar_cfg = updated.avatar.clone();
+    *lock_unpoisoned(&state.settings) = updated;
+    sync_avatar_window(&app, &avatar_cfg);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_avatar_always_on_top(
+    always_on_top: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut updated = lock_unpoisoned(&state.settings).clone();
+    let lang = updated.language;
+    updated.avatar.always_on_top = always_on_top;
+    state
+        .settings_store
+        .save(&updated)
+        .map_err(|_| format_storage_error(lang))?;
+    let avatar_cfg = updated.avatar.clone();
+    *lock_unpoisoned(&state.settings) = updated;
+    sync_avatar_window(&app, &avatar_cfg);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_avatar_size(
+    size_px: u32,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<u32, String> {
+    let mut updated = lock_unpoisoned(&state.settings).clone();
+    let lang = updated.language;
+    let clamped = clamp_avatar_size(size_px);
+    updated.avatar.size_px = clamped;
+    state
+        .settings_store
+        .save(&updated)
+        .map_err(|_| format_storage_error(lang))?;
+    let avatar_cfg = updated.avatar.clone();
+    *lock_unpoisoned(&state.settings) = updated;
+    sync_avatar_window(&app, &avatar_cfg);
+    Ok(clamped)
+}
+
+#[tauri::command]
+pub fn set_avatar_sit_mode(
+    sit: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let mut updated = lock_unpoisoned(&state.settings).clone();
+    let lang = updated.language;
+    updated.avatar.vrm_sit_mode = sit;
+    state
+        .settings_store
+        .save(&updated)
+        .map_err(|_| format_storage_error(lang))?;
+    let avatar_cfg = updated.avatar.clone();
+    *lock_unpoisoned(&state.settings) = updated;
+    sync_avatar_window(&app, &avatar_cfg);
+    Ok(())
+}
+
+fn normalize_rotation_deg(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let mut wrapped = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if wrapped <= -180.0 {
+        wrapped = 180.0;
+    }
+    (wrapped * 10.0).round() / 10.0
+}
+
+#[tauri::command]
+pub fn set_avatar_rotation(
+    rotation_deg: f32,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<f32, String> {
+    let mut updated = lock_unpoisoned(&state.settings).clone();
+    let lang = updated.language;
+    let normalized = normalize_rotation_deg(rotation_deg);
+    updated.avatar.vrm_rotation_deg = normalized;
+    state
+        .settings_store
+        .save(&updated)
+        .map_err(|_| format_storage_error(lang))?;
+    let avatar_cfg = updated.avatar.clone();
+    *lock_unpoisoned(&state.settings) = updated;
+    sync_avatar_window(&app, &avatar_cfg);
+    Ok(normalized)
+}
+
+#[tauri::command]
+pub fn toggle_avatar_visible(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let mut updated = lock_unpoisoned(&state.settings).clone();
+    let lang = updated.language;
+    updated.avatar.enabled = !updated.avatar.enabled;
+    let enabled = updated.avatar.enabled;
+    state
+        .settings_store
+        .save(&updated)
+        .map_err(|_| format_storage_error(lang))?;
+    let avatar_cfg = updated.avatar.clone();
+    *lock_unpoisoned(&state.settings) = updated;
+    sync_avatar_window(&app, &avatar_cfg);
+    Ok(enabled)
+}
+
+#[tauri::command]
+pub fn toggle_dock_from_avatar(app: AppHandle) -> Result<(), String> {
+    if let Some(dock) = app.get_webview_window("dock") {
+        let visible = dock.is_visible().unwrap_or(false);
+        let focused = dock.is_focused().unwrap_or(false);
+        if visible && focused {
+            let _ = dock.hide();
+        } else {
+            let _ = dock.show();
+            let _ = dock.unminimize();
+            let _ = dock.set_focus();
+        }
+    }
     Ok(())
 }
 
@@ -411,6 +747,11 @@ pub fn respond_confirmation(approved: bool, state: State<'_, AppState>) -> Resul
     Ok(())
 }
 
+struct ActiveDeepgramWs {
+    pcm_tx: tokio::sync::mpsc::UnboundedSender<Vec<i16>>,
+    result_handle: tauri::async_runtime::JoinHandle<Result<String, VoiceError>>,
+}
+
 #[tauri::command]
 pub fn set_hands_free_active(
     active: bool,
@@ -420,15 +761,25 @@ pub fn set_hands_free_active(
     if !active {
         state.hands_free.stop();
         let _ = app.emit("voice:hands_free_state", false);
+        let _ = app.emit("voice:wake_word", false);
         return Ok(false);
     }
 
     let settings = lock_unpoisoned(&state.settings).clone();
     let lang = settings.language;
+    let wake_ready = state.voice_models.wakeword_ready();
+    let wake_enabled = settings.wake_word_enabled && wake_ready;
+    eprintln!(
+        "[voice] manos libres iniciado (wake_word_setting={}, wake_ready={}, active_wake_word={})",
+        settings.wake_word_enabled, wake_ready, wake_enabled
+    );
     let config = HandsFreeConfig {
         silence_end_ms: settings.vad_silence_ms.clamp(250, 2000),
         barge_in_enabled: settings.barge_in_enabled,
         echo_guard_mode: settings.echo_guard_mode,
+        wake_word_enabled: wake_enabled,
+        wake_window_secs: u64::from(settings.wake_word_window_secs.clamp(5, 120)),
+        wakeword_dir: Some(state.voice_models.wakeword_dir()),
     };
 
     let tts_for_speaking = Arc::clone(&state.tts);
@@ -456,10 +807,25 @@ pub fn set_hands_free_active(
     let turn_cancel = Arc::clone(&state.turn_cancel);
     let current_state_ev = Arc::clone(&state.current_agent_state);
     let stt = Arc::clone(&state.stt);
+    let deepgram_stt = Arc::clone(&state.deepgram_stt);
     let last_voice_timing = Arc::clone(&state.last_voice_timing);
     let turn_running = Arc::clone(&state.turn_running);
+    let active_ws: Arc<Mutex<Option<ActiveDeepgramWs>>> = Arc::new(Mutex::new(None));
 
     let on_event: Arc<dyn Fn(HandsFreeEvent) + Send + Sync> = Arc::new(move |ev| match ev {
+        HandsFreeEvent::WakeWordDetected { score } => {
+            eprintln!("[voice] wake word detectada (score={score:.2})");
+            let _ = app_for_ev.emit("voice:wake_word", true);
+            *lock_unpoisoned(&current_state_ev) = AgentState::Listening;
+            let _ = app_for_ev.emit("agent:state", AgentState::Listening);
+        }
+        HandsFreeEvent::WakeWindowExpired => {
+            let _ = app_for_ev.emit("voice:wake_word", false);
+            if !turn_running.load(Ordering::SeqCst) {
+                *lock_unpoisoned(&current_state_ev) = AgentState::Idle;
+                let _ = app_for_ev.emit("agent:state", AgentState::Idle);
+            }
+        }
         HandsFreeEvent::SpeechStarted { barge_in } => {
             if barge_in {
                 let st = *lock_unpoisoned(&current_state_ev);
@@ -475,6 +841,40 @@ pub fn set_hands_free_active(
             }
             *lock_unpoisoned(&current_state_ev) = AgentState::Listening;
             let _ = app_for_ev.emit("agent:state", AgentState::Listening);
+
+            // Abrir Deepgram WebSocket en paralelo mientras el usuario habla (0 créditos en silencio).
+            if deepgram_stt.has_api_key() {
+                let (pcm_tx, mut pcm_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<i16>>();
+                let dg = Arc::clone(&deepgram_stt);
+                let app_ws = app_for_ev.clone();
+                let result_handle = tauri::async_runtime::spawn(async move {
+                    let cur_lang = app_ws
+                        .try_state::<AppState>()
+                        .map(|s| lock_unpoisoned(&s.settings).language)
+                        .unwrap_or(Language::Es);
+                    let app_interim = app_ws.clone();
+                    let on_interim: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |partial| {
+                        let _ = app_interim.emit("voice:interim_transcript", partial);
+                    });
+                    let Some(session_res) = dg.start_stream(cur_lang, Some(on_interim)).await else {
+                        return Err(VoiceError::Process("Deepgram sin clave".into()));
+                    };
+                    let session = session_res?;
+                    while let Some(chunk) = pcm_rx.recv().await {
+                        session.try_send_pcm(&chunk);
+                    }
+                    session.finish().await
+                });
+                *lock_unpoisoned(&active_ws) = Some(ActiveDeepgramWs {
+                    pcm_tx,
+                    result_handle,
+                });
+            }
+        }
+        HandsFreeEvent::SpeechAudioChunk(pcm) => {
+            if let Some(ref ws) = *lock_unpoisoned(&active_ws) {
+                let _ = ws.pcm_tx.send(pcm);
+            }
         }
         HandsFreeEvent::UtteranceReady { wav_bytes, eot_at } => {
             let stt_clone = Arc::clone(&stt);
@@ -482,21 +882,49 @@ pub fn set_hands_free_active(
             let timing_clone = Arc::clone(&last_voice_timing);
             let turn_running_clone = Arc::clone(&turn_running);
             let state_clone = Arc::clone(&current_state_ev);
+            let ws_taken = lock_unpoisoned(&active_ws).take();
+
             tauri::async_runtime::spawn(async move {
                 let Some(app_state) = app_clone.try_state::<AppState>() else {
                     return;
                 };
                 let cur_lang = lock_unpoisoned(&app_state.settings).language;
                 let stt_start = Instant::now();
-                let transcript = match stt_clone.transcribe(wav_bytes, cur_lang).await {
-                    Ok(t) => t,
-                    Err(err) => {
-                        let _ = app_clone.emit("agent:error", format_voice_error(&err, cur_lang));
-                        *lock_unpoisoned(&state_clone) = AgentState::Idle;
-                        let _ = app_clone.emit("agent:state", AgentState::Idle);
-                        return;
+
+                let ws_transcript = if let Some(ws) = ws_taken {
+                    drop(ws.pcm_tx);
+                    match ws.result_handle.await {
+                        Ok(Ok(text)) if !text.trim().is_empty() => {
+                            eprintln!(
+                                "[perf] stt={}ms mode=deepgram_ws model=nova-3",
+                                stt_start.elapsed().as_millis()
+                            );
+                            Some(text)
+                        }
+                        Ok(Err(err)) => {
+                            eprintln!("[perf] deepgram ws fallback a REST/local: {err}");
+                            None
+                        }
+                        _ => None,
                     }
+                } else {
+                    None
                 };
+
+                let transcript = match ws_transcript {
+                    Some(t) => t,
+                    None => match stt_clone.transcribe(wav_bytes, cur_lang).await {
+                        Ok(t) => t,
+                        Err(err) => {
+                            let _ =
+                                app_clone.emit("agent:error", format_voice_error(&err, cur_lang));
+                            *lock_unpoisoned(&state_clone) = AgentState::Idle;
+                            let _ = app_clone.emit("agent:state", AgentState::Idle);
+                            return;
+                        }
+                    },
+                };
+
                 let stt_ms = stt_start.elapsed().as_millis() as u64;
                 let trimmed = transcript.trim().to_string();
                 if trimmed.is_empty() {
@@ -524,6 +952,7 @@ pub fn set_hands_free_active(
             });
         }
         HandsFreeEvent::Error(msg) => {
+            *lock_unpoisoned(&active_ws) = None;
             let _ = app_for_ev.emit("agent:error", msg);
             let _ = app_for_ev.emit("voice:hands_free_state", false);
         }
@@ -543,6 +972,53 @@ pub fn set_hands_free_active(
 
     let _ = app.emit("voice:hands_free_state", true);
     Ok(true)
+}
+
+#[tauri::command]
+pub fn get_wake_word_status(state: State<'_, AppState>) -> WakeWordStatus {
+    let dir = state.voice_models.wakeword_dir();
+    let active_model = state
+        .voice_models
+        .active_wakeword_model()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+    WakeWordStatus {
+        ready: state.voice_models.wakeword_ready(),
+        active_model,
+        custom_model_path: dir.join("hey_companion.onnx").to_string_lossy().to_string(),
+    }
+}
+
+#[tauri::command]
+pub async fn download_wake_word_models(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WakeWordStatus, String> {
+    let ui_lang = lock_unpoisoned(&state.settings).language;
+    let wake_manager = VoiceModelManager::new(state.voice_models.wakeword_dir());
+    let specs = [OWW_MELSPEC_SPEC, OWW_EMBEDDING_SPEC, OWW_HEY_JARVIS_SPEC];
+
+    for spec in &specs {
+        if wake_manager.models_dir().join(spec.filename).is_file() {
+            continue;
+        }
+        let app_handle = app.clone();
+        let asset_id = spec.id.to_string();
+        wake_manager
+            .download_asset(spec, move |downloaded, total| {
+                let _ = app_handle.emit(
+                    "voice:download_progress",
+                    VoiceDownloadProgressPayload {
+                        asset_id: asset_id.clone(),
+                        downloaded,
+                        total,
+                    },
+                );
+            })
+            .await
+            .map_err(|err| format_voice_error(&err, ui_lang))?;
+    }
+
+    Ok(get_wake_word_status(state))
 }
 
 #[tauri::command]
@@ -693,6 +1169,103 @@ fn spawn_agent_turn_with_mode(
     let settings = lock_unpoisoned(&state.settings).clone();
     let lang = settings.language;
 
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+
+    // Comandos vocales instantáneos para controlar el avatar sin costo de LLM ni captura.
+    if let Some(avatar_cmd) = match_avatar_voice_command(&trimmed) {
+        let mut updated = settings.clone();
+        let reply = match avatar_cmd {
+            AvatarVoiceCommand::SetAlwaysOnTop(false) => {
+                updated.avatar.always_on_top = false;
+                match lang {
+                    Language::Es => "Listo, ya no me superpongo sobre tus ventanas.",
+                    Language::En => "Done, I'm no longer staying on top of your windows.",
+                }
+            }
+            AvatarVoiceCommand::SetAlwaysOnTop(true) => {
+                updated.avatar.always_on_top = true;
+                match lang {
+                    Language::Es => "Listo, vuelvo a quedar siempre encima.",
+                    Language::En => "Done, I'm back to staying on top.",
+                }
+            }
+            AvatarVoiceCommand::Hide => {
+                updated.avatar.enabled = false;
+                match lang {
+                    Language::Es => "Listo, oculté el avatar.",
+                    Language::En => "Done, I hid the avatar.",
+                }
+            }
+            AvatarVoiceCommand::Show => {
+                updated.avatar.enabled = true;
+                match lang {
+                    Language::Es => "Listo, aquí estoy de nuevo.",
+                    Language::En => "Done, I'm back on screen.",
+                }
+            }
+            AvatarVoiceCommand::SetLocked(true) => {
+                updated.avatar.locked = true;
+                match lang {
+                    Language::Es => "Listo, bloqueé la posición del avatar.",
+                    Language::En => "Done, the avatar position is now locked.",
+                }
+            }
+            AvatarVoiceCommand::SetLocked(false) => {
+                updated.avatar.locked = false;
+                match lang {
+                    Language::Es => "Listo, desbloqueé el avatar para que puedas moverlo.",
+                    Language::En => "Done, the avatar is unlocked so you can move it.",
+                }
+            }
+            AvatarVoiceCommand::SetSitMode(true) => {
+                updated.avatar.vrm_sit_mode = true;
+                match lang {
+                    Language::Es => "Listo, me quedo sentada.",
+                    Language::En => "Okay, I'll stay seated.",
+                }
+            }
+            AvatarVoiceCommand::SetSitMode(false) => {
+                updated.avatar.vrm_sit_mode = false;
+                match lang {
+                    Language::Es => "Listo, ya me puse de pie.",
+                    Language::En => "Okay, I'm standing back up.",
+                }
+            }
+        };
+
+        let _ = state.settings_store.save(&updated);
+        let avatar_cfg = updated.avatar.clone();
+        let voice_id = updated.voice_id.clone();
+        *lock_unpoisoned(&state.settings) = updated;
+        sync_avatar_window(app, &avatar_cfg);
+
+        let reply_string = reply.to_string();
+        let _ = app.emit(
+            "agent:message",
+            AssistantMessagePayload {
+                text: reply_string.clone(),
+                speech: Some(reply_string.clone()),
+            },
+        );
+        let tts_token = replace_tts_token(&state.tts_cancel);
+        let tts = Arc::clone(&state.tts);
+        let app_clone = app.clone();
+        let current_state_ref = Arc::clone(&state.current_agent_state);
+        tauri::async_runtime::spawn(async move {
+            *lock_unpoisoned(&current_state_ref) = AgentState::Speaking;
+            let _ = app_clone.emit("agent:state", AgentState::Speaking);
+            if let Err(err) = tts.speak(&reply_string, &voice_id, tts_token).await {
+                eprintln!("TTS de confirmación de avatar omitido: {err}");
+            }
+            *lock_unpoisoned(&current_state_ref) = AgentState::Idle;
+            let _ = app_clone.emit("agent:state", AgentState::Idle);
+        });
+        return Ok(());
+    }
+
     if require_provider(&state.provider, lang).is_err() {
         return Err(missing_api_key_message(lang));
     }
@@ -700,11 +1273,6 @@ fn spawn_agent_turn_with_mode(
     let model_id = settings
         .model_id
         .ok_or_else(|| missing_model_message(lang))?;
-
-    let trimmed = text.trim().to_string();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
 
     let turn_guard = TurnRunningGuard::try_acquire(&state.turn_running)
         .ok_or_else(|| turn_already_running_message(lang))?;

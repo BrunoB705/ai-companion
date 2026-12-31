@@ -16,6 +16,7 @@ export default defineConfig({
       input: {
         dock: resolve(__dirname, "index.html"),
         overlay: resolve(__dirname, "overlay.html"),
+        avatar: resolve(__dirname, "avatar.html"),
       },
     },
   },

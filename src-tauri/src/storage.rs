@@ -57,15 +57,102 @@ pub enum EchoGuardMode {
     SpeakerSafe,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AvatarMode {
+    #[default]
+    Rig2d,
+    Image,
+    Vrm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AvatarImageSlots {
+    pub idle: Option<String>,
+    pub talking: Option<String>,
+    pub blink: Option<String>,
+    pub thinking: Option<String>,
+}
+
+fn default_avatar_enabled() -> bool {
+    true
+}
+
+fn default_avatar_size_px() -> u32 {
+    220
+}
+
+fn default_avatar_always_on_top() -> bool {
+    true
+}
+
+fn default_avatar_bounce_enabled() -> bool {
+    true
+}
+
+fn default_avatar_talk_threshold() -> f32 {
+    0.08
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AvatarSettings {
+    #[serde(default = "default_avatar_enabled")]
+    pub enabled: bool,
+    pub mode: AvatarMode,
+    #[serde(default = "default_avatar_size_px")]
+    pub size_px: u32,
+    pub position_x: Option<i32>,
+    pub position_y: Option<i32>,
+    #[serde(default = "default_avatar_always_on_top")]
+    pub always_on_top: bool,
+    pub locked: bool,
+    #[serde(default = "default_avatar_bounce_enabled")]
+    pub bounce_enabled: bool,
+    #[serde(default = "default_avatar_talk_threshold")]
+    pub talk_threshold: f32,
+    pub vrm_spring_bones: bool,
+    pub vrm_sit_mode: bool,
+    pub vrm_rotation_deg: f32,
+    pub image_slots: AvatarImageSlots,
+    pub vrm_file: Option<String>,
+}
+
+impl Default for AvatarSettings {
+    fn default() -> Self {
+        Self {
+            enabled: default_avatar_enabled(),
+            mode: AvatarMode::Rig2d,
+            size_px: default_avatar_size_px(),
+            position_x: None,
+            position_y: None,
+            always_on_top: default_avatar_always_on_top(),
+            locked: false,
+            bounce_enabled: default_avatar_bounce_enabled(),
+            talk_threshold: default_avatar_talk_threshold(),
+            vrm_spring_bones: false,
+            vrm_sit_mode: false,
+            vrm_rotation_deg: 0.0,
+            image_slots: AvatarImageSlots::default(),
+            vrm_file: None,
+        }
+    }
+}
+
 fn default_vad_silence_ms() -> u32 {
-    600
+    900
 }
 
 fn default_barge_in_enabled() -> bool {
     true
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_wake_word_window_secs() -> u32 {
+    12
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub language: Language,
@@ -82,6 +169,10 @@ pub struct AppSettings {
     #[serde(default = "default_barge_in_enabled")]
     pub barge_in_enabled: bool,
     pub echo_guard_mode: EchoGuardMode,
+    pub wake_word_enabled: bool,
+    #[serde(default = "default_wake_word_window_secs")]
+    pub wake_word_window_secs: u32,
+    pub avatar: AvatarSettings,
 }
 
 impl Default for AppSettings {
@@ -99,6 +190,9 @@ impl Default for AppSettings {
             vad_silence_ms: default_vad_silence_ms(),
             barge_in_enabled: default_barge_in_enabled(),
             echo_guard_mode: EchoGuardMode::Standard,
+            wake_word_enabled: false,
+            wake_word_window_secs: default_wake_word_window_secs(),
+            avatar: AvatarSettings::default(),
         }
     }
 }
@@ -218,7 +312,8 @@ impl SettingsStore {
         let Ok(contents) = fs::read_to_string(&self.path) else {
             return AppSettings::default();
         };
-        serde_json::from_str(&contents).unwrap_or_default()
+        let cleaned = contents.trim_start_matches('\u{feff}');
+        serde_json::from_str(cleaned).unwrap_or_default()
     }
 
     pub fn save(&self, settings: &AppSettings) -> Result<(), StorageError> {
@@ -273,7 +368,7 @@ mod tests {
         assert_eq!(defaults.voice_id, "es_ES-davefx-medium");
         assert!(!defaults.onboarding_complete);
         assert_eq!(defaults.voice_mode, VoiceMode::PushToTalk);
-        assert_eq!(defaults.vad_silence_ms, 600);
+        assert_eq!(defaults.vad_silence_ms, 900);
         assert!(defaults.barge_in_enabled);
         assert_eq!(defaults.echo_guard_mode, EchoGuardMode::Standard);
 
@@ -290,6 +385,29 @@ mod tests {
             vad_silence_ms: 900,
             barge_in_enabled: false,
             echo_guard_mode: EchoGuardMode::SpeakerSafe,
+            wake_word_enabled: true,
+            wake_word_window_secs: 30,
+            avatar: AvatarSettings {
+                enabled: true,
+                mode: AvatarMode::Image,
+                size_px: 260,
+                position_x: Some(1200),
+                position_y: Some(680),
+                always_on_top: false,
+                locked: true,
+                bounce_enabled: false,
+                talk_threshold: 0.12,
+                vrm_spring_bones: true,
+                vrm_sit_mode: true,
+                vrm_rotation_deg: 35.0,
+                image_slots: AvatarImageSlots {
+                    idle: Some("idle.png".into()),
+                    talking: Some("talking.png".into()),
+                    blink: None,
+                    thinking: None,
+                },
+                vrm_file: Some("vrm.vrm".into()),
+            },
         };
         store.save(&updated).unwrap();
         assert_eq!(store.load(), updated);

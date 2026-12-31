@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
 use serde_json::{json, Value};
 
 use crate::input::{InputAction, MouseButton, ScrollDir};
@@ -176,25 +179,180 @@ fn highlight_and_explain_tool() -> ToolDefinition {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AllowedAppTarget {
     Executable(&'static str),
     Uri(&'static str),
+    Shortcut(PathBuf),
 }
 
-/// Closed allow-list of safe Windows applications/URIs the agent may launch directly.
-/// Never passes raw LLM text to a shell.
-pub fn resolve_allowed_app(name: &str) -> Option<AllowedAppTarget> {
-    let normalized = name
-        .trim()
-        .to_lowercase()
-        .replace('á', "a")
-        .replace('é', "e")
-        .replace('í', "i")
-        .replace('ó', "o")
-        .replace('ú', "u");
+fn normalize_app_query(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut last_space = true;
+    for ch in name.trim().to_lowercase().chars() {
+        let mapped = match ch {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            c if c.is_ascii_alphanumeric() => c,
+            _ => ' ',
+        };
+        if mapped == ' ' {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(mapped);
+            last_space = false;
+        }
+    }
+    out.trim().to_string()
+}
 
-    match normalized.as_str() {
+fn is_blocked_shortcut_name(norm_stem: &str) -> bool {
+    const BLOCKED: &[&str] = &[
+        "uninstall",
+        "desinstalar",
+        "remove",
+        "cmd",
+        "command prompt",
+        "simbolo del sistema",
+        "powershell",
+        "regedit",
+        "registry editor",
+        "editor del registro",
+        "diskpart",
+        "format",
+        "task scheduler",
+        "programador de tareas",
+    ];
+    BLOCKED.iter().any(|b| {
+        norm_stem == *b
+            || norm_stem.starts_with(&format!("{b} "))
+            || norm_stem.ends_with(&format!(" {b}"))
+            || norm_stem.contains(&format!(" {b} "))
+    })
+}
+
+fn collect_shortcuts_in_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_shortcuts_in_dir(&path, depth - 1, out);
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url") {
+                out.push(path);
+            }
+        }
+    }
+}
+
+fn shortcut_search_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_root = |p: PathBuf| {
+        if p.is_dir() && seen.insert(p.clone()) {
+            roots.push(p);
+        }
+    };
+
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        push_root(
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    if let Some(progdata) = std::env::var_os("ProgramData") {
+        push_root(
+            PathBuf::from(progdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        push_root(PathBuf::from(profile).join("Desktop"));
+    }
+    if let Some(public_dir) = std::env::var_os("PUBLIC") {
+        push_root(PathBuf::from(public_dir).join("Desktop"));
+    }
+    roots
+}
+
+pub fn find_installed_shortcut_in_roots(query: &str, roots: &[PathBuf]) -> Option<PathBuf> {
+    let norm_query = match normalize_app_query(query).as_str() {
+        "lol" => "league of legends".to_string(),
+        "riot" => "riot client".to_string(),
+        "obs" => "obs studio".to_string(),
+        other => other.to_string(),
+    };
+    if norm_query.len() < 2 || is_blocked_shortcut_name(&norm_query) {
+        return None;
+    }
+
+    let query_tokens: Vec<&str> = norm_query.split_whitespace().collect();
+    let mut candidates = Vec::new();
+    for root in roots {
+        collect_shortcuts_in_dir(root, 4, &mut candidates);
+    }
+
+    let mut best: Option<(i32, PathBuf)> = None;
+    for path in candidates {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let norm_stem = normalize_app_query(stem);
+        if norm_stem.is_empty() || is_blocked_shortcut_name(&norm_stem) {
+            continue;
+        }
+
+        let extra_len = norm_stem.len().saturating_sub(norm_query.len()) as i32;
+        let score = if norm_stem == norm_query {
+            1000
+        } else if norm_stem.starts_with(&norm_query) {
+            850 - extra_len
+        } else if !query_tokens.is_empty()
+            && query_tokens.iter().all(|tok| {
+                norm_stem
+                    .split_whitespace()
+                    .any(|st| st == *tok || st.starts_with(tok))
+            })
+        {
+            700 - extra_len
+        } else if norm_query.len() >= 4 && norm_stem.contains(&norm_query) {
+            550 - extra_len
+        } else {
+            continue;
+        };
+
+        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            best = Some((score, path));
+        }
+    }
+
+    best.map(|(_, path)| path)
+}
+
+/// Resuelve aplicaciones comunes de Windows y accesos directos instalados en
+/// Menú Inicio / Escritorio (.lnk / .url). Nunca ejecuta comandos arbitrarios.
+pub fn resolve_allowed_app(name: &str) -> Option<AllowedAppTarget> {
+    let normalized = normalize_app_query(name);
+
+    let builtin = match normalized.as_str() {
         "chrome" | "google chrome" => Some(AllowedAppTarget::Executable("chrome.exe")),
         "edge" | "microsoft edge" => Some(AllowedAppTarget::Executable("msedge.exe")),
         "firefox" | "mozilla firefox" => Some(AllowedAppTarget::Executable("firefox.exe")),
@@ -219,25 +377,32 @@ pub fn resolve_allowed_app(name: &str) -> Option<AllowedAppTarget> {
             Some(AllowedAppTarget::Executable("code"))
         }
         _ => None,
+    };
+
+    if builtin.is_some() {
+        return builtin;
     }
+
+    find_installed_shortcut_in_roots(&normalized, &shortcut_search_roots())
+        .map(AllowedAppTarget::Shortcut)
 }
 
 fn open_app_tool() -> ToolDefinition {
     ToolDefinition {
         name: "open_app".into(),
-        description: "Quickly launch a common Windows app by name in one step (chrome, edge, \
-                      firefox, notepad, calculator, explorer, settings, paint, word, excel, \
-                      powerpoint, outlook, spotify, whatsapp, vscode). Use this instead of \
-                      hunting for taskbar or desktop icons. Only set done_message if launching \
-                      the app completes the user's ENTIRE request; omit done_message when more \
-                      steps are needed (e.g. open Chrome and then search on YouTube)."
+        description: "Quickly launch ANY installed Windows application or game by name in one step \
+                      (checks common Windows apps AND installed Start Menu / Desktop shortcuts, \
+                      e.g. chrome, League of Legends, Discord, Steam, Spotify, VS Code, Valorant, etc.). \
+                      Always try this first instead of hunting for taskbar or desktop icons. Only set \
+                      done_message if launching the app completes the user's ENTIRE request; omit \
+                      done_message when more steps are needed."
             .into(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "app": {
                     "type": "string",
-                    "description": "App name from the allowed list (e.g. \"chrome\", \"notepad\", \"settings\")"
+                    "description": "Name of the installed application or game to launch (e.g. \"chrome\", \"League of Legends\", \"Discord\", \"Steam\")"
                 },
                 "done_message": {
                     "type": "string",
@@ -450,5 +615,46 @@ fn finish_tool() -> ToolDefinition {
             },
             "required": ["message"]
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_installed_game_shortcuts_and_blocks_dangerous_ones() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ai_companion_shortcuts_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("Riot Games")).unwrap();
+        let lol = tmp.join("Riot Games").join("League of Legends.lnk");
+        let uninstall = tmp.join("Riot Games").join("Uninstall League of Legends.lnk");
+        let ps = tmp.join("Windows PowerShell.lnk");
+        std::fs::write(&lol, b"").unwrap();
+        std::fs::write(&uninstall, b"").unwrap();
+        std::fs::write(&ps, b"").unwrap();
+
+        let roots = vec![tmp.clone()];
+        assert_eq!(
+            find_installed_shortcut_in_roots("League of Legends", &roots),
+            Some(lol.clone())
+        );
+        assert_eq!(
+            find_installed_shortcut_in_roots("lol", &roots),
+            Some(lol)
+        );
+        assert_eq!(
+            find_installed_shortcut_in_roots("PowerShell", &roots),
+            None
+        );
+        assert_eq!(
+            find_installed_shortcut_in_roots("Uninstall League of Legends", &roots),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
