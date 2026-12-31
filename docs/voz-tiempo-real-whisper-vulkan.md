@@ -25,9 +25,9 @@ Además, `whisper-server.exe` se inicia con flags de baja latencia:
 - `-sns` (supresión de tokens no verbales)
 - `-bs 1 -bo 1` (decodificación *greedy*)
 
-## 2. Aceleración GPU con Vulkan (GPU compatible con Vulkan)
+## 2. Aceleración GPU con Vulkan (opcional)
 
-El binario actual `whisper-server.exe` en `%LOCALAPPDATA%\ai-companion\bin\` es CPU-only (`ggml-cpu-*.dll`). En equipos con GPU AMD (como **GPU compatible con Vulkan**), puedes usar el build con backend **Vulkan** de `whisper.cpp` para Windows:
+Por defecto, el binario `whisper-server.exe` instalado en `%LOCALAPPDATA%\ai-companion\bin\` es CPU-only (`ggml-cpu-*.dll`). En equipos con GPU compatible con **Vulkan** (AMD, Intel o NVIDIA), puedes usar el build con backend Vulkan de `whisper.cpp` para Windows:
 
 1. Descarga el paquete `whisper-bin-x64` con soporte Vulkan (`ggml-vulkan.dll`) desde los releases oficiales de `whisper.cpp`.
 2. Copia `whisper-server.exe`, `whisper-cli.exe`, `ggml.dll`, `ggml-base.dll`, `ggml-vulkan.dll` y las DLL `ggml-cpu-*.dll` en:
