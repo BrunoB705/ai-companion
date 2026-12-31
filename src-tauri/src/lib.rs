@@ -35,8 +35,8 @@ use crate::vision::capture::ActiveMonitorCapture;
 use crate::vision::uia::WindowsUiaReader;
 use crate::vision::ScreenContextWatcher;
 use crate::voice::{
-    AudioRecorder, HandsFreeController, PiperSidecarTts, TtsEngine, VoiceModelManager,
-    WhisperSidecarStt,
+    AudioRecorder, HandsFreeController, HybridStt, PiperSidecarTts, SttEngine, TtsEngine,
+    VoiceModelManager, WhisperSidecarStt, DEFAULT_CLOUD_STT_MODEL,
 };
 
 struct EscapeHookContext {
@@ -103,11 +103,18 @@ pub fn run() {
         .with_context_watcher(context_watcher),
     );
 
+    let provider_slot: Arc<RwLock<Option<Arc<dyn LlmProvider>>>> =
+        Arc::new(RwLock::new(initial_provider));
     let models_dir = VoiceModelManager::default_dir();
     let voice_models = Arc::new(VoiceModelManager::new(models_dir.clone()));
     let recorder = Arc::new(AudioRecorder::new());
     let hands_free = Arc::new(HandsFreeController::new());
-    let stt = Arc::new(WhisperSidecarStt::new(models_dir.clone(), None));
+    let local_stt: Arc<dyn SttEngine> = Arc::new(WhisperSidecarStt::new(models_dir.clone(), None));
+    let stt: Arc<dyn SttEngine> = Arc::new(HybridStt::new(
+        Arc::clone(&provider_slot),
+        local_stt,
+        DEFAULT_CLOUD_STT_MODEL,
+    ));
     let tts = Arc::new(PiperSidecarTts::new(models_dir, None));
     let tts_for_warmup = Arc::clone(&tts);
     let tts_cancel = Arc::new(Mutex::new(CancellationToken::new()));
@@ -122,7 +129,7 @@ pub fn run() {
         settings: Mutex::new(initial_settings),
         registered_hotkey: Mutex::new(None),
         secret_store,
-        provider: Arc::new(RwLock::new(initial_provider)),
+        provider: provider_slot,
         orchestrator: Arc::clone(&orchestrator),
         abort_monitor: Arc::clone(&abort_monitor),
         recorder,

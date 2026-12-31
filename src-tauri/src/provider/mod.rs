@@ -63,6 +63,7 @@ pub enum MessageContent {
 pub enum ContentPart {
     Text(String),
     ImageJpegBase64(String),
+    AudioWavBase64(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -195,6 +196,17 @@ pub trait LlmProvider: Send + Sync {
         Ok(resp)
     }
     fn set_reasoning_mode(&self, _mode: crate::storage::ReasoningMode) {}
+
+    async fn transcribe_audio(
+        &self,
+        _wav_bytes: &[u8],
+        _lang: Language,
+        _model_id: &str,
+    ) -> Result<String, ProviderError> {
+        Err(ProviderError::Unexpected(
+            "audio transcription not supported by this provider".into(),
+        ))
+    }
 }
 
 pub fn pick_default_model(models: &[VisionModelInfo]) -> Option<String> {

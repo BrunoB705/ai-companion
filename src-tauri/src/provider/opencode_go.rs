@@ -16,7 +16,8 @@ use crate::provider::{
     ChatMessage, ContentPart, LlmProvider, MessageContent, ProviderError, StreamEvent, ToolCall,
     ToolDefinition, TurnRequest, TurnResponse, UsageSnapshot, VisionModelInfo,
 };
-use crate::storage::ReasoningMode;
+use crate::storage::{Language, ReasoningMode};
+use crate::vision::watcher::encode_base64;
 
 pub const DEFAULT_BASE_URL: &str = "https://opencode.ai/inference/go";
 pub const APP_USER_AGENT: &str = "ai-companion-win/0.1.0";
@@ -368,6 +369,66 @@ impl LlmProvider for OpenCodeGoProvider {
             *guard = mode;
         }
     }
+
+    async fn transcribe_audio(
+        &self,
+        wav_bytes: &[u8],
+        lang: Language,
+        model_id: &str,
+    ) -> Result<String, ProviderError> {
+        if wav_bytes.len() <= 44 {
+            return Ok(String::new());
+        }
+        let (system_prompt, user_hint) = match lang {
+            Language::Es => (
+                "Eres un transcriptor de voz exacto. Transcribe literalmente lo que dice el usuario en español (conservando nombres de apps en inglés como Chrome, YouTube, WhatsApp, Spotify, Excel, VS Code). Devuelve SOLO la transcripción limpia sin comillas ni explicaciones. Si solo hay silencio o ruido, devuelve una cadena vacía.",
+                "Transcribe este audio exactamente.",
+            ),
+            Language::En => (
+                "You are a verbatim speech-to-text transcriber. Output ONLY the exact spoken words with normal punctuation, no quotes or explanations. If there is only silence or noise, output an empty string.",
+                "Transcribe this audio verbatim.",
+            ),
+        };
+
+        let audio_b64 = encode_base64(wav_bytes);
+        let req = TurnRequest {
+            model_id: model_id.to_string(),
+            session_id: uuid::Uuid::new_v4().to_string(),
+            system_prompt: system_prompt.to_string(),
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: Some(MessageContent::Parts(vec![
+                    ContentPart::Text(user_hint.to_string()),
+                    ContentPart::AudioWavBase64(audio_b64),
+                ])),
+                tool_calls: vec![],
+                tool_call_id: None,
+            }],
+            tools: vec![],
+            max_tokens: Some(180),
+        };
+
+        let resp = self.complete_turn(req).await?;
+        Ok(clean_cloud_transcript(resp.text.as_deref().unwrap_or("")))
+    }
+}
+
+fn clean_cloud_transcript(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '«' | '»'))
+        .trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "[blank_audio]" | "(silencio)" | "[silencio]" | "(silence)" | "[silence]"
+    ) {
+        return String::new();
+    }
+    trimmed.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn parse_tool_arguments(raw: &str) -> Result<Value, ProviderError> {
@@ -515,6 +576,13 @@ fn to_wire_message(msg: ChatMessage) -> WireMessage {
                             "image_url": { "url": url },
                         })
                     }
+                    ContentPart::AudioWavBase64(data) => serde_json::json!({
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": data,
+                            "format": "wav",
+                        },
+                    }),
                 })
                 .collect(),
         ),
@@ -1375,5 +1443,49 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, ProviderError::Cancelled);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn transcribes_wav_audio_via_input_audio_part() {
+        let server = MockServer::start().await;
+        let wav = vec![0u8; 64];
+        let expected_b64 = encode_base64(&wav);
+
+        Mock::given(method("POST"))
+            .and(path("/openai/v1/chat/completions"))
+            .and(body_partial_json(json!({
+                "model": "mimo-v2.6-flash",
+                "messages": [
+                    { "role": "system" },
+                    {
+                        "role": "user",
+                        "content": [
+                            { "type": "text" },
+                            {
+                                "type": "input_audio",
+                                "input_audio": {
+                                    "data": expected_b64,
+                                    "format": "wav"
+                                }
+                            }
+                        ]
+                    }
+                ]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "«Abrime Chrome y buscá música en YouTube»" }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = OpenCodeGoProvider::with_base_url("test-key".into(), server.uri());
+        let text = provider
+            .transcribe_audio(&wav, Language::Es, "mimo-v2.6-flash")
+            .await
+            .unwrap();
+        assert_eq!(text, "Abrime Chrome y buscá música en YouTube");
     }
 }

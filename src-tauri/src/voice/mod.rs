@@ -3,6 +3,7 @@ pub mod hands_free;
 pub mod metrics;
 pub mod models;
 pub mod recorder;
+pub mod stt_hybrid;
 pub mod stt_whisper;
 pub mod tts_piper;
 pub mod vad;
@@ -31,6 +32,7 @@ pub use recorder::{
     encode_wav_16k_mono, f32_to_i16_samples, AudioRecorder, ContinuousAudioStream,
     StreamingResampler, VAD_FRAME_SAMPLES,
 };
+pub use stt_hybrid::{HybridStt, DEFAULT_CLOUD_STT_MODEL};
 pub use stt_whisper::WhisperSidecarStt;
 pub use tts_piper::PiperSidecarTts;
 pub use vad::{SileroVad, SpeechSegmenter, SpeechSegmenterConfig, VadEngine, VadSegmentEvent};

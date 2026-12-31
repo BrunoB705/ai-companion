@@ -59,13 +59,7 @@ fn resample_to_16k_mono(samples: &[f32], channels: usize, input_sample_rate: u32
         mono.push(sample);
     }
 
-    // Gently boost quiet microphones so Whisper hears consonants clearly,
-    // without amplifying pure silence or clipping normal speech.
-    let gain = if peak > 0.01 && peak < 0.5 {
-        (0.85 / peak).min(12.0)
-    } else {
-        1.0
-    };
+    let gain = compute_speech_gain(&mono);
     if gain > 1.0 {
         for s in &mut mono {
             *s = (*s * gain).clamp(-1.0, 1.0);
@@ -116,19 +110,36 @@ fn resample_to_16k_mono(samples: &[f32], channels: usize, input_sample_rate: u32
 
 pub const VAD_FRAME_SAMPLES: usize = 512;
 
+/// Calcula ganancia adaptativa basada en RMS (con tope suave) para que un pico aislado
+/// (ej. clic de tecla) no deje la voz demasiado baja, sin amplificar silencio puro.
+fn compute_speech_gain(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 1.0;
+    }
+    let mut peak = 0.0_f32;
+    let mut sum_sq = 0.0_f64;
+    for &s in samples {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        sum_sq += f64::from(s) * f64::from(s);
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    if peak <= 0.01 || rms <= 0.004 {
+        return 1.0;
+    }
+    let peak_gain = if peak < 0.5 { 0.85 / peak } else { 1.0 };
+    let rms_gain = if rms < 0.14 { 0.22 / rms } else { 1.0 };
+    peak_gain.max(rms_gain).min(12.0).max(1.0)
+}
+
 /// Normaliza suavemente muestras PCM `f32` a 16-bit mono sin amplificar silencio puro.
 pub fn f32_to_i16_samples(samples: &[f32]) -> Vec<i16> {
     if samples.is_empty() {
         return Vec::new();
     }
-    let peak = samples
-        .iter()
-        .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
-    let gain = if peak > 0.01 && peak < 0.5 {
-        (0.85 / peak).min(12.0)
-    } else {
-        1.0
-    };
+    let gain = compute_speech_gain(samples);
     samples
         .iter()
         .map(|&s| {
